@@ -58,6 +58,8 @@ void HostFailPoolDump(hostfail_pool *p);
 struct hostlist_file {
 	char *filename;
 	file_mod_sig mod_sig;
+	bool loaded;
+	time_t retry_after;
 	hostlist_pool *hostlist;
 	LIST_ENTRY(hostlist_file) next;
 };
@@ -121,6 +123,8 @@ void ipsetPrint(ipset *ipset);
 struct ipset_file {
 	char *filename;
 	file_mod_sig mod_sig;
+	bool loaded;
+	time_t retry_after;
 	ipset ipset;
 	LIST_ENTRY(ipset_file) next;
 };

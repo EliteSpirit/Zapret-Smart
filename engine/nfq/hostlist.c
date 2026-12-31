@@ -82,7 +82,7 @@ bool AppendHostList(hostlist_pool **hostlist, const char *filename)
 		}
 		else
 		{
-			DLOG_ERR("zlib decompression failed : result %d\n",r);
+			DLOG_ERR("zlib decompression failed for %s : result %d\n",filename,r);
 			return false;
 		}
 	}
@@ -99,6 +99,12 @@ bool AppendHostList(hostlist_pool **hostlist, const char *filename)
 				fclose(F);
 				return false;
 			}
+		}
+		if (ferror(F))
+		{
+			DLOG_ERR("Could not read hostlist %s\n", filename);
+			fclose(F);
+			return false;
 		}
 		fclose(F);
 	}
@@ -117,15 +123,26 @@ static bool LoadHostList(struct hostlist_file *hfile)
 			// stat() error
 			DLOG_PERROR("file_mod_signature");
 			DLOG_ERR("cannot access hostlist file '%s'. in-memory content remains unchanged.\n",hfile->filename);
+			return hfile->loaded;
+		}
+		if (hfile->loaded && FILE_MOD_COMPARE(&hfile->mod_sig,&fsig) &&
+			(!hfile->retry_after || time(NULL) < hfile->retry_after)) return true;
+
+		hostlist_pool *next = NULL;
+		if (!AppendHostList(&next, hfile->filename))
+		{
+			HostlistPoolDestroy(&next);
+			if (!hfile->loaded) return false;
+			// Keep the last complete copy. Avoid retrying a broken file on every packet.
+			DLOG_ERR("Keeping previous hostlist for %s\n", hfile->filename);
+			hfile->mod_sig = fsig;
+			hfile->retry_after = time(NULL) + 5;
 			return true;
 		}
-		if (FILE_MOD_COMPARE(&hfile->mod_sig,&fsig)) return true; // up to date
 		HostlistPoolDestroy(&hfile->hostlist);
-		if (!AppendHostList(&hfile->hostlist, hfile->filename))
-		{
-			HostlistPoolDestroy(&hfile->hostlist);
-			return false;
-		}
+		hfile->hostlist = next;
+		hfile->loaded = true;
+		hfile->retry_after = 0;
 		hfile->mod_sig=fsig;
 	}
 	return true;

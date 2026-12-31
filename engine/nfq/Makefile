@@ -22,6 +22,13 @@ SRC_FILES = *.c crypto/*.c
 
 all: nfqws
 
+.PHONY: test-lists
+test-lists:
+	mkdir -p ../../artifacts
+	$(CC) $(CFLAGS) -I. ../../tests/engine/list-reload.c hostlist.c ipset.c pools.c helpers.c params.c gzip.c \
+		$(LDFLAGS) $(LDFLAGS_LINUX) -lz -o ../../artifacts/list-reload
+	../../artifacts/list-reload
+
 nfqws: $(SRC_FILES)
 	$(CC) -s $(CFLAGS) -o nfqws $(SRC_FILES) $(LIBS_LINUX) $(LDFLAGS) $(LDFLAGS_LINUX)
 

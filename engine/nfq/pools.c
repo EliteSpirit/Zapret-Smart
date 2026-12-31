@@ -177,7 +177,7 @@ bool strlist_search(const struct str_list_head *head, const char *str)
 
 struct hostlist_file *hostlist_files_add(struct hostlist_files_head *head, const char *filename)
 {
-	struct hostlist_file *entry = malloc(sizeof(struct hostlist_file));
+	struct hostlist_file *entry = calloc(1, sizeof(*entry));
 	if (entry)
 	{
 		if (filename)
@@ -188,10 +188,6 @@ struct hostlist_file *hostlist_files_add(struct hostlist_files_head *head, const
 				return false;
 			}
 		}
-		else
-			entry->filename = NULL;
-		FILE_MOD_RESET(&entry->mod_sig);
-		entry->hostlist = NULL;
 		LIST_INSERT_HEAD(head, entry, next);
 	}
 	return entry;
@@ -423,7 +419,7 @@ void ipsetPrint(ipset *ipset)
 
 struct ipset_file *ipset_files_add(struct ipset_files_head *head, const char *filename)
 {
-	struct ipset_file *entry = malloc(sizeof(struct ipset_file));
+	struct ipset_file *entry = calloc(1, sizeof(*entry));
 	if (entry)
 	{
 		if (filename)
@@ -434,10 +430,6 @@ struct ipset_file *ipset_files_add(struct ipset_files_head *head, const char *fi
 				return false;
 			}
 		}
-		else
-			entry->filename = NULL;
-		FILE_MOD_RESET(&entry->mod_sig);
-		memset(&entry->ipset,0,sizeof(entry->ipset));
 		LIST_INSERT_HEAD(head, entry, next);
 	}
 	return entry;

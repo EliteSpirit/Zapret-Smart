@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.IO.Compression;
 using ZapretSmart.Core.Engine;
 using ZapretSmart.Core.Search;
 using ZapretSmart.Core.Strategies;
@@ -139,6 +140,32 @@ public class EngineDryRunTests
         if (!Path.GetFileNameWithoutExtension(Engine!).Equals("winws", StringComparison.OrdinalIgnoreCase)) return;
         var (code, output) = RunEngine(["--dry-run", "--wf-tcp=443", arg]);
         Assert.True(code != 0, output);
+    }
+
+    [EngineTheory]
+    [InlineData("hostlist", "example.org\n")]
+    [InlineData("ipset", "192.0.2.0/24\n")]
+    public void CompressedListsMustHaveACompleteGzipStream(string kind, string line)
+    {
+        var path = Path.Combine(Layout.ListsDir, kind + ".gz");
+        var win = Path.GetFileNameWithoutExtension(Engine!).Equals("winws", StringComparison.OrdinalIgnoreCase);
+        string[] args = ["--dry-run", win ? "--wf-tcp=443" : "--qnum=200", $"--{kind}={path}"];
+        foreach (var content in new[] { "", line })
+        {
+            using (var file = File.Create(path))
+            using (var gzip = new GZipStream(file, CompressionMode.Compress))
+                gzip.Write(System.Text.Encoding.ASCII.GetBytes(content));
+            var (code, output) = RunEngine(args);
+            Assert.True(code == 0, output);
+            Assert.Contains("uncompressed size", output);
+        }
+
+        // The payload is intact, only the trailer is truncated.
+        using (var file = File.OpenWrite(path)) file.SetLength(file.Length - 4);
+        var (failed, reason) = RunEngine(args);
+        Assert.NotEqual(0, failed);
+        Assert.Contains("decompression failed", reason);
+        Assert.Contains(kind + ".gz", reason);
     }
 
     private static (int Code, string Output) RunEngine(IEnumerable<string> argv)

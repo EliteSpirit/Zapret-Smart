@@ -31,7 +31,12 @@ int z_readfile(FILE *F, char **buf, size_t *size)
 			r = Z_ERRNO;
 			goto zerr;
 		}
-		if (!zs.avail_in) break;
+		// EOF before the gzip trailer means the list is incomplete.
+		if (!zs.avail_in)
+		{
+			r = Z_DATA_ERROR;
+			goto zerr;
+		}
 		zs.next_in = in;
 		do
 		{
@@ -54,7 +59,8 @@ int z_readfile(FILE *F, char **buf, size_t *size)
 		} while (r == Z_OK && zs.avail_in);
 	} while (r == Z_OK);
 
-	if (*size < bufsize)
+	// realloc(ptr, 0) may free the allocation and return NULL.
+	if (*size && *size < bufsize)
 	{
 		// free extra space
 		if ((newbuf = realloc(*buf, *size))) *buf = newbuf;
@@ -67,6 +73,7 @@ zerr:
 	inflateEnd(&zs);
 	free(*buf);
 	*buf = NULL;
+	*size = 0;
 	return r;
 }
 

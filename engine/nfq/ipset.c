@@ -97,7 +97,7 @@ static bool AppendIpset(ipset *ips, const char *filename)
 		}
 		else
 		{
-			DLOG_ERR("zlib decompression failed : result %d\n",r);
+			DLOG_ERR("zlib decompression failed for %s : result %d\n",filename,r);
 			return false;
 		}
 	}
@@ -114,6 +114,12 @@ static bool AppendIpset(ipset *ips, const char *filename)
 				fclose(F);
 				return false;
 			}
+		}
+		if (ferror(F))
+		{
+			DLOG_ERR("Could not read ipset %s\n", filename);
+			fclose(F);
+			return false;
 		}
 		fclose(F);
 	}
@@ -132,15 +138,26 @@ static bool LoadIpset(struct ipset_file *hfile)
 			// stat() error
 			DLOG_PERROR("file_mod_signature");
 			DLOG_ERR("cannot access ipset file '%s'. in-memory content remains unchanged.\n",hfile->filename);
+			return hfile->loaded;
+		}
+		if (hfile->loaded && FILE_MOD_COMPARE(&hfile->mod_sig,&fsig) &&
+			(!hfile->retry_after || time(NULL) < hfile->retry_after)) return true;
+
+		ipset next = {0};
+		if (!AppendIpset(&next, hfile->filename))
+		{
+			ipsetDestroy(&next);
+			if (!hfile->loaded) return false;
+			// Keep the last complete copy. Avoid retrying a broken file on every packet.
+			DLOG_ERR("Keeping previous ipset for %s\n", hfile->filename);
+			hfile->mod_sig = fsig;
+			hfile->retry_after = time(NULL) + 5;
 			return true;
 		}
-		if (FILE_MOD_COMPARE(&hfile->mod_sig,&fsig)) return true; // up to date
 		ipsetDestroy(&hfile->ipset);
-		if (!AppendIpset(&hfile->ipset, hfile->filename))
-		{
-			ipsetDestroy(&hfile->ipset);
-			return false;
-		}
+		hfile->ipset = next;
+		hfile->loaded = true;
+		hfile->retry_after = 0;
 		hfile->mod_sig=fsig;
 	}
 	return true;
