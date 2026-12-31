@@ -311,9 +311,16 @@ public sealed class EditorTests : IDisposable
         search.ApplyResult(new SearchResult([MetaQuest.Store], [], [], null, true)
         {
             CompletedPhases = new HashSet<SearchPhase> { SearchPhase.Baseline },
-            Baseline = [new ProbeResult(MetaQuest.Store, false, TimeSpan.Zero, 123, "CSS · static.xx.fbcdn.net — таймаут")],
+            Baseline =
+            [
+                new ProbeResult(MetaQuest.Store, false, TimeSpan.Zero, 123, "CSS · static.xx.fbcdn.net — таймаут"),
+                new ProbeResult(MetaQuest.SignIn, false, TimeSpan.FromSeconds(6), 0, "таймаут"),
+            ],
         }, MetaQuest.Targets);
-        Assert.Contains("CSS · static.xx.fbcdn.net", search.Summary);
+        Assert.Contains("CSS · static.xx.fbcdn.net — таймаут", search.Summary);
+        Assert.Contains("auth.meta.com — таймаут", search.Summary);
+        Assert.Contains("ограничен по времени", search.Summary);
+        Assert.DoesNotContain("отменён", search.Phase);
         Assert.False(search.SaveResultCommand.CanExecute(null));
         Assert.Equal([true, false, false, false], search.Steps.Select(s => s.IsDone));
     }

@@ -142,9 +142,11 @@ internal sealed class QuestStoreProbe(Func<HttpMessageHandler> createHandler, Ti
                 return new Download(size, status, null, document is null ? null : Encoding.UTF8.GetString(document.GetBuffer(), 0, (int)size));
             }
         }
-        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        catch (Exception e) when (e is OperationCanceledException or TimeoutException)
         {
-            return Failed($"таймаут после {size} байт");
+            // ConnectTimeout срабатывает независимо от общего таймера витрины.
+            // Отмену всего поиска ProbeAsync проверяет после каждой группы загрузок.
+            return Failed(size == 0 ? "таймаут при ожидании ответа" : $"таймаут после {size} байт");
         }
         catch (Exception e) when (e is IOException or HttpRequestException)
         {

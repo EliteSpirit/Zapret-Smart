@@ -1,3 +1,5 @@
+using System.Diagnostics;
+
 namespace ZapretSmart.Core.Search;
 
 internal static class ProbeBatch
@@ -9,7 +11,16 @@ internal static class ProbeBatch
         var options = new ParallelOptions { MaxDegreeOfParallelism = 16, CancellationToken = ct };
         await Parallel.ForEachAsync(Enumerable.Range(0, targets.Count), options, async (i, token) =>
         {
-            results[i] = await prober.ProbeAsync(targets[i], token).ConfigureAwait(false);
+            var start = Stopwatch.GetTimestamp();
+            try
+            {
+                results[i] = await prober.ProbeAsync(targets[i], token).ConfigureAwait(false);
+            }
+            catch (Exception e) when (!token.IsCancellationRequested && (e is OperationCanceledException or TimeoutException))
+            {
+                // Локальный таймаут одной цели не должен останавливать соседние проверки.
+                results[i] = new ProbeResult(targets[i], false, Stopwatch.GetElapsedTime(start), 0, "таймаут");
+            }
         }).ConfigureAwait(false);
         return results;
     }

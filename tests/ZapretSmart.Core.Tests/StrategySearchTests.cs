@@ -67,6 +67,31 @@ public class StrategySearchTests
             new SearchOptions { Targets = targets, TimeBudget = budget ?? TimeSpan.FromHours(1) }, null, CancellationToken.None);
 
     [Fact]
+    public async Task LocalTimeoutDoesNotCancelOtherTargetsOrTheNextCandidate()
+    {
+        var attempts = 0;
+        var net = new FakeNetwork(new()
+        {
+            ["slow.com"] = _ => ++attempts switch
+            {
+                1 => throw new TaskCanceledException("ConnectTimeout", new TimeoutException()),
+                2 => throw new TimeoutException(),
+                _ => true,
+            },
+            ["ok.com"] = _ => true,
+        });
+        var result = await Run(net, null, "slow.com", "ok.com");
+
+        Assert.Equal(["ok.com"], result.NotBlocked);
+        Assert.Equal(["slow.com"], result.Blocked);
+        Assert.Contains("таймаут", result.Baseline[0].Error);
+        Assert.Contains(result.Ranking, s => s.Passed == 0 && s.Error is null);
+        Assert.True(result.Best?.IsFull);
+        Assert.Contains(SearchPhase.Verify, result.CompletedPhases);
+        Assert.False(result.BudgetExhausted);
+    }
+
+    [Fact]
     public async Task NothingBlockedMeansNoEngineRuns()
     {
         var net = new FakeNetwork(new() { ["a.com"] = _ => true });

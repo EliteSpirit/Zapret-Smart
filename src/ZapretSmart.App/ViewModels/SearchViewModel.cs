@@ -180,7 +180,7 @@ public sealed partial class SearchViewModel : ObservableObject, IDisposable
         Best = null;
         Tested.Clear();
         Summary = "";
-        _cts = new CancellationTokenSource();
+        var run = _cts = new CancellationTokenSource();
         var bypassWasOn = _main.IsRunning;
         var runningId = _main.SelectedStrategy?.Strategy.Id;
 
@@ -195,7 +195,7 @@ public sealed partial class SearchViewModel : ObservableObject, IDisposable
             _tempDir = Path.Combine(Path.GetTempPath(), "ZapretSmart-search-" + Guid.NewGuid().ToString("N")[..8]);
             Directory.CreateDirectory(_tempDir);
             await File.WriteAllLinesAsync(Path.Combine(_tempDir, SearchOptions.TargetsListId + ".txt"),
-                IsMetaMode ? MetaQuest.Hosts : SearchTargets.Hosts(targets), _cts.Token);
+                IsMetaMode ? MetaQuest.Hosts : SearchTargets.Hosts(targets), run.Token);
 
             var layout = _main.Paths.Layout with { ListsDir = _tempDir, IpsetsDir = _tempDir };
             _host = new WinwsEngineHost(_main.Paths.EngineExe, layout, EngineReadyTimeout);
@@ -203,19 +203,25 @@ public sealed partial class SearchViewModel : ObservableObject, IDisposable
             proxy?.Start();
             var prober = proxy is null ? new HttpsProber(ProbeTimeout) : MetaQuest.CreateProber(proxy, ProbeTimeout);
             var search = new StrategySearch(_host, prober);
-            var run = _cts;
             var progress = new Progress<SearchProgress>(p =>
             {
                 if (_cts == run && !HasResult) OnProgress(p);
             });
 
-            var result = await Task.Run(() => search.RunAsync(options, progress, _cts.Token));
+            var result = await Task.Run(() => search.RunAsync(options, progress, run.Token));
             ApplyResult(result, targets);
         }
-        catch (OperationCanceledException)
+        catch (OperationCanceledException) when (run.IsCancellationRequested)
         {
             SetStep(0);
             Phase = "Поиск отменён";
+        }
+        catch (OperationCanceledException e)
+        {
+            SetStep(0);
+            Phase = "Поиск прерван";
+            Summary = "Проверка прервалась до завершения поиска. Подробности в журнале.";
+            _main.AppendLog($"Поиск прерван · {e.GetBaseException().Message}");
         }
         catch (SearchAbortedException e)
         {
@@ -343,8 +349,10 @@ public sealed partial class SearchViewModel : ObservableObject, IDisposable
         var store = results.FirstOrDefault(r => r.Domain == MetaQuest.Store);
         if (store is null) return "";
         var page = store.Ok ? "HTML, CSS и JavaScript загружены" : store.Error ?? "ошибка загрузки";
+        static string Status(ProbeResult r) => r.Ok ? $"HTTP {r.HttpStatus}"
+            : r.Error == "таймаут" ? "таймаут" : "нет ответа";
         var other = results.Where(r => r.Domain != MetaQuest.Store)
-            .Select(r => $"{SearchTargets.Host(r.Domain)} — " + (r.Ok ? $"HTTP {r.HttpStatus}" : "нет ответа"));
+            .Select(r => $"{SearchTargets.Host(r.Domain)} — {Status(r)}");
         return "До подбора · " + page + ".\n" + string.Join(", ", other)
             + (results.Any(r => r.Domain == "graph.oculus.com" && r.HttpStatus == 400)
                 ? "\nAPI может отвечать 400 на проверку без параметров." : "");

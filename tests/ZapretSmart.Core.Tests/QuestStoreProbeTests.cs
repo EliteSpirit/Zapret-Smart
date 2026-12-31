@@ -126,6 +126,55 @@ public class QuestStoreProbeTests
     }
 
     [Fact]
+    public async Task ConnectTimeoutBeforeStoreDeadlineIsAFailedProbe()
+    {
+        // Истекает именно ConnectTimeout HttpClient. Сеть и сервер не нужны.
+        var store = new QuestStoreProbe(() => new SocketsHttpHandler
+        {
+            UseProxy = false,
+            ConnectTimeout = TimeSpan.FromMilliseconds(100),
+            ConnectCallback = async (_, ct) =>
+            {
+                await Task.Delay(Timeout.InfiniteTimeSpan, ct);
+                throw new InvalidOperationException();
+            },
+        }, TimeSpan.FromSeconds(15));
+
+        var result = await store.ProbeAsync(CancellationToken.None).WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.False(result.Ok);
+        Assert.Contains("Витрина", result.Error);
+        Assert.Contains("таймаут", result.Error);
+    }
+
+    [Theory]
+    [InlineData(".css", "CSS")]
+    [InlineData(".js", "JavaScript")]
+    public async Task AssetTimeoutKeepsTheFileNameAndOtherDownloads(string suffix, string label)
+    {
+        var handler = new Handler(uri => uri.AbsolutePath.EndsWith(suffix, StringComparison.Ordinal)
+            ? throw new TaskCanceledException("ConnectTimeout", new TimeoutException()) : Normal(uri));
+        var result = await Probe(handler);
+        Assert.False(result.Ok);
+        Assert.Contains(label, result.Error);
+        Assert.Contains("таймаут", result.Error);
+        Assert.True(result.Bytes > Encoding.UTF8.GetByteCount(Html));
+        Assert.Equal(3, handler.Requests.Count);
+    }
+
+    [Fact]
+    public async Task CallerCanStopSearchDuringAssetDownload()
+    {
+        using var stop = new CancellationTokenSource();
+        var handler = new Handler(uri =>
+        {
+            if (uri.AbsolutePath.EndsWith(".js", StringComparison.Ordinal)) stop.Cancel();
+            stop.Token.ThrowIfCancellationRequested();
+            return Normal(uri);
+        });
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => Probe(handler, stop.Token));
+    }
+
+    [Fact]
     public async Task CancellationIsNotAProbeFailure()
     {
         await Assert.ThrowsAnyAsync<OperationCanceledException>(() => Probe(new Handler(Normal), new CancellationToken(true)));
