@@ -46,7 +46,9 @@ public sealed class EngineRunner(string executablePath) : IDisposable
             var ownDriver = Path.Combine(Path.GetDirectoryName(ExecutablePath)!, WinDivertDoctor.DriverFile);
             if (WinDivertDoctor.RepairStaleService(ownDriver) is { } repaired) Output?.Invoke("! " + repaired);
 
-            var p = new Process { StartInfo = psi, EnableRaisingEvents = true };
+            _process?.Dispose();
+            _process = null;
+            var p = new Process { StartInfo = psi };
             var openFailed = false;
             p.OutputDataReceived += (_, e) => { if (e.Data is not null) Output?.Invoke(e.Data); };
             p.ErrorDataReceived += (_, e) =>
@@ -80,11 +82,22 @@ public sealed class EngineRunner(string executablePath) : IDisposable
                 Exited?.Invoke(code);
             };
 
-            p.Start();
-            BindToAppLifetime(p);
-            p.BeginOutputReadLine();
-            p.BeginErrorReadLine();
-            _process = p;
+            try
+            {
+                p.Start();
+                _process = p;
+                BindToAppLifetime(p);
+                p.BeginOutputReadLine();
+                p.BeginErrorReadLine();
+                // Даже при мгновенном выходе обработчик должен дождаться обоих каналов вывода.
+                p.EnableRaisingEvents = true;
+            }
+            catch
+            {
+                if (_process is null) p.Dispose();
+                else Dispose();
+                throw;
+            }
         }
     }
 

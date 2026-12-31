@@ -236,6 +236,21 @@ public sealed class EditorTests : IDisposable
         false);
 
     [AvaloniaFact]
+    public void IncompleteSearchDoesNotClaimSitesAreAvailableOrDiagnoseBlocking()
+    {
+        using var vm = CreateVm();
+        var search = vm.Search;
+        search.ApplyResult(new SearchResult([], [], [], null, true), ["a.com"]);
+        Assert.Contains("исходную проверку", search.Summary);
+        Assert.DoesNotContain("Ни одна цель", search.Summary);
+        var score = FoundResult().Best!;
+        search.ApplyResult(new SearchResult(["a.com", "b.com"], [], [score], null, false), ["a.com", "b.com"]);
+        Assert.Contains("подтвердить", search.Summary);
+        Assert.DoesNotContain("DNS", search.Summary);
+        Assert.False(search.SaveResultCommand.CanExecute(null));
+    }
+
+    [AvaloniaFact]
     public void SavedSearchResultCoversTheSitesItWasFoundFor()
     {
         var vm = CreateVm();

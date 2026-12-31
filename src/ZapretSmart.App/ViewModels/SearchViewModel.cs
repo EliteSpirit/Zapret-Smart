@@ -16,7 +16,7 @@ public sealed record ScoreRow(string Label, string Result, string Latency, bool 
 
     public static ScoreRow From(CandidateScore s) => new(
         s.Candidate.Label,
-        s.Error is not null ? "движок не запустился" : $"{s.Passed}/{s.Total}",
+        s.Error is not null ? "ошибка движка" : $"{s.Passed}/{s.Total}",
         s.Passed > 0 ? $"{s.MedianLatency.TotalMilliseconds:0} мс" : "",
         s.IsFull,
         s.Error is not null);
@@ -285,13 +285,22 @@ public sealed partial class SearchViewModel : ObservableObject, IDisposable
         _blocked = r.Blocked;
         var lines = new List<string>();
         if (r.NotBlocked.Count > 0) lines.Add("Открываются и без обхода: " + SearchTargets.DisplayList(r.NotBlocked));
-        if (r.Blocked.Count == 0)
+        if (r.Blocked.Count == 0 && r.BudgetExhausted)
+        {
+            lines.Add("Не хватило времени на исходную проверку сайтов.");
+        }
+        else if (r.Blocked.Count == 0)
         {
             lines.Add("Ни одна цель не заблокирована — искать нечего. Если сайты на самом деле не работают в браузере: проверьте, не включён ли VPN или другой обход (GoodbyeDPI, zapret) — тогда проверка идёт через них.");
         }
         else if (r.Best is null)
         {
-            lines.Add("Ни одна техника не открыла заблокированные цели. Вероятно, блокировка по IP или подмена DNS: такое стратегия не обходит.");
+            if (r.Ranking.Any(s => s.Passed > 0))
+                lines.Add("Некоторые цели открывались, но подтвердить результат повторными проверками не удалось.");
+            else if (r.Ranking.Any(s => s.Error is null))
+                lines.Add("Ни одна из проверенных стратегий не открыла недоступные цели.");
+            else
+                lines.Add("Не удалось завершить проверку ни одной стратегии.");
         }
         else
         {
@@ -299,9 +308,9 @@ public sealed partial class SearchViewModel : ObservableObject, IDisposable
             if (r.MissedByBest.Count > 0)
                 lines.Add("С ней не открылись, хотя открывались другими вариантами (см. список ниже): " + SearchTargets.DisplayList(r.MissedByBest));
             if (r.Unreachable.Count > 0)
-                lines.Add("Не открыл ни один вариант (вероятно, блокировка по IP или подмена DNS): " + SearchTargets.DisplayList(r.Unreachable));
+                lines.Add("Не открылись ни с одним из проверенных вариантов: " + SearchTargets.DisplayList(r.Unreachable));
         }
-        if (r.BudgetExhausted) lines.Add("Время вышло до конца перебора — можно запустить поиск с большим лимитом.");
+        if (r.BudgetExhausted) lines.Add("Поиск ограничен по времени. Для более полной проверки увеличьте лимит.");
         if (_main.CommunityEnabled && r.Best is not null)
         {
             lines.Add(!CommunityReports.IsStandardTargets(targets)

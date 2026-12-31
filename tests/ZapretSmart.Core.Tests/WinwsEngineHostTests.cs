@@ -98,6 +98,34 @@ public sealed class WinwsEngineHostTests : IDisposable
     }
 
     [UnixFact]
+    public async Task CancelledOrDisposedHostDoesNotStartAnotherProcess()
+    {
+        var host = HostWith("echo 'capture is started'\nexec sleep 30");
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => host.StartAsync(Probe, new CancellationToken(true)));
+        host.Dispose();
+        await Assert.ThrowsAsync<ObjectDisposedException>(() => host.StartAsync(Probe, CancellationToken.None));
+        Assert.False(File.Exists(PidFile));
+    }
+
+    [UnixFact]
+    public async Task DisposeWhileWaitingForReadyCompletesPromptly()
+    {
+        var host = HostWith("exec sleep 30");
+        var start = host.StartAsync(Probe, CancellationToken.None);
+        host.Dispose();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => start.WaitAsync(TimeSpan.FromSeconds(3)));
+        host.Dispose();
+    }
+
+    [UnixFact]
+    public async Task ReadyMarkerInFilenameIsNotAReadySignal()
+    {
+        using var host = HostWith("echo 'Loading hostlist /dir/capture is started.txt'\necho 'file error' >&2\nexit 1");
+        var e = await Assert.ThrowsAsync<EngineStartException>(() => host.StartAsync(Probe, CancellationToken.None));
+        Assert.Contains("file error", e.Message);
+    }
+
+    [UnixFact]
     public async Task ExitBeforeReadyIsStartFailureWithOutput()
     {
         using var host = HostWith("echo 'A copy of winws is already running with the same filter'\nexit 1");

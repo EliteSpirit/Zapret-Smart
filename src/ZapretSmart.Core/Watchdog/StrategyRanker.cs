@@ -14,7 +14,7 @@ public sealed class StrategyRanker(IEngineHost engine, IProber prober)
         foreach (var s in strategies)
         {
             ct.ThrowIfCancellationRequested();
-            IAsyncDisposable session;
+            IEngineSession session;
             try
             {
                 session = await engine.StartAsync(s, ct).ConfigureAwait(false);
@@ -25,15 +25,18 @@ public sealed class StrategyRanker(IEngineHost engine, IProber prober)
                 continue;
             }
 
-            ProbeResult[] results;
             await using (session.ConfigureAwait(false))
-                results = await Task.WhenAll(targets.Select(t => prober.ProbeAsync(t, ct))).ConfigureAwait(false);
-            scores.Add(new StrategyScore(s, results.Count(r => r.Ok), targets.Count, null));
+            {
+                var passed = await CheckAsync(prober, targets, ct).ConfigureAwait(false);
+                scores.Add(session.IsRunning
+                    ? new StrategyScore(s, passed, targets.Count, null)
+                    : new StrategyScore(s, 0, targets.Count, "движок завершился во время проверки"));
+            }
         }
         // Стабильная сортировка: при равенстве выигрывает стоящая раньше (текущая стратегия идёт первой).
         return scores.OrderByDescending(x => x.Passed).ToList();
     }
 
     public static async Task<int> CheckAsync(IProber prober, IReadOnlyList<string> targets, CancellationToken ct) =>
-        (await Task.WhenAll(targets.Select(t => prober.ProbeAsync(t, ct))).ConfigureAwait(false)).Count(r => r.Ok);
+        (await prober.ProbeAllAsync(targets, ct).ConfigureAwait(false)).Count(r => r.Ok);
 }

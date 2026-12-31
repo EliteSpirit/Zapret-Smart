@@ -9,10 +9,16 @@ public interface IProber
     Task<ProbeResult> ProbeAsync(string domain, CancellationToken ct);
 }
 
+public interface IEngineSession : IAsyncDisposable
+{
+    /// <summary>Если процесс завершился до окончания проверки, её результат нельзя засчитывать.</summary>
+    bool IsRunning { get; }
+}
+
 public interface IEngineHost
 {
     /// <summary>Запускает движок и дожидается начала перехвата. Движок останавливается при DisposeAsync сессии.</summary>
-    Task<IAsyncDisposable> StartAsync(Strategy strategy, CancellationToken ct);
+    Task<IEngineSession> StartAsync(Strategy strategy, CancellationToken ct);
 }
 
 public sealed class EngineStartException(string message) : Exception(message);

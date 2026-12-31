@@ -1,4 +1,3 @@
-using System.Collections.Concurrent;
 using ZapretSmart.Core.Engine;
 using ZapretSmart.Core.Strategies;
 
@@ -9,30 +8,60 @@ public sealed class WinwsEngineHost(string executablePath, EngineLayout layout, 
 {
     public const string ReadyMarker = "capture is started";
 
-    private readonly ConcurrentDictionary<EngineRunner, byte> _live = new();
+    private readonly Dictionary<EngineRunner, TaskCompletionSource> _live = [];
+    private bool _disposed;
 
-    public async Task<IAsyncDisposable> StartAsync(Strategy strategy, CancellationToken ct)
+    public async Task<IEngineSession> StartAsync(Strategy strategy, CancellationToken ct)
     {
+        ct.ThrowIfCancellationRequested();
         var argv = EngineCommandBuilder.Build(strategy, layout, scope).Argv;
         var runner = new EngineRunner(executablePath);
-        var output = new ConcurrentQueue<string>();
-        var errors = new ConcurrentQueue<string>();
+        var output = new Queue<string>();
+        var errors = new Queue<string>();
         var ready = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        void Remember(Queue<string> lines, string line, int limit)
+        {
+            if (ready.Task.IsCompleted || string.IsNullOrWhiteSpace(line)) return;
+            lock (output)
+            {
+                if (lines.Count == limit) lines.Dequeue();
+                lines.Enqueue(line);
+            }
+        }
+
+        string Tail()
+        {
+            lock (output)
+            {
+                var rest = output.Where(l => !errors.Contains(l)).TakeLast(5 - errors.Count);
+                return string.Join(" | ", errors.Concat(rest));
+            }
+        }
 
         runner.Output += line =>
         {
-            output.Enqueue(line);
-            if (line.Contains(ReadyMarker, StringComparison.Ordinal)) ready.TrySetResult();
+            if (line.Trim() is ReadyMarker or "windivert initialized. capture is started.") ready.TrySetResult();
+            else Remember(output, line, 8);
         };
-        runner.ErrorOutput += line => { if (!string.IsNullOrWhiteSpace(line)) errors.Enqueue(line); };
-        runner.Exited += code => ready.TrySetException(
-            new EngineStartException($"движок завершился с кодом {code}: {Tail(errors, output)}"));
+        runner.ErrorOutput += line => Remember(errors, line, 3);
+        runner.Exited += code =>
+        {
+            if (!ready.Task.IsCompleted)
+                ready.TrySetException(new EngineStartException($"движок завершился с кодом {code}: {Tail()}"));
+        };
 
-        _live[runner] = 0;
         try
         {
-            runner.Start(argv);
+            lock (_live)
+            {
+                ct.ThrowIfCancellationRequested();
+                ObjectDisposedException.ThrowIf(_disposed, this);
+                _live.Add(runner, ready);
+                runner.Start(argv);
+            }
             await ready.Task.WaitAsync(readyTimeout, ct).ConfigureAwait(false);
+            ct.ThrowIfCancellationRequested();
         }
         catch (System.ComponentModel.Win32Exception e)
         {
@@ -43,7 +72,7 @@ public sealed class WinwsEngineHost(string executablePath, EngineLayout layout, 
         catch (TimeoutException)
         {
             Release(runner);
-            throw new EngineStartException($"движок не начал перехват за {readyTimeout.TotalSeconds:0} с: {Tail(errors, output)}");
+            throw new EngineStartException($"движок не начал перехват за {readyTimeout.TotalSeconds:0} с: {Tail()}");
         }
         catch
         {
@@ -53,31 +82,38 @@ public sealed class WinwsEngineHost(string executablePath, EngineLayout layout, 
         return new Session(this, runner);
     }
 
-    /// <summary>Сначала stderr (причина отказа), потом хвост общего вывода без пустых строк.</summary>
-    private static string Tail(IEnumerable<string> errors, IEnumerable<string> output)
+    private bool Remove(EngineRunner runner)
     {
-        var err = errors.TakeLast(3).ToList();
-        var rest = output.Where(l => !string.IsNullOrWhiteSpace(l) && !err.Contains(l)).TakeLast(5 - err.Count);
-        return string.Join(" | ", err.Concat(rest));
+        lock (_live) return _live.Remove(runner);
     }
 
     private void Release(EngineRunner runner)
     {
-        _live.TryRemove(runner, out _);
-        runner.Dispose();
+        if (Remove(runner)) runner.Dispose();
     }
 
     public void Dispose()
     {
-        foreach (var runner in _live.Keys) Release(runner);
+        lock (_live)
+        {
+            _disposed = true;
+            foreach (var (runner, ready) in _live)
+            {
+                ready.TrySetCanceled();
+                runner.Dispose();
+            }
+            _live.Clear();
+        }
     }
 
-    private sealed class Session(WinwsEngineHost host, EngineRunner runner) : IAsyncDisposable
+    private sealed class Session(WinwsEngineHost host, EngineRunner runner) : IEngineSession
     {
+        public bool IsRunning => runner.IsRunning;
+
         public async ValueTask DisposeAsync()
         {
-            await runner.StopAsync().ConfigureAwait(false);
-            host.Release(runner);
+            if (!host.Remove(runner)) return;
+            using (runner) await runner.StopAsync().ConfigureAwait(false);
         }
     }
 }

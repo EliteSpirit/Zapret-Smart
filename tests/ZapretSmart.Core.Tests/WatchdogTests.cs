@@ -83,19 +83,21 @@ public class WatchdogTests
         public List<string> Started { get; } = [];
         public string? FailToStart { get; init; }
 
-        public Task<IAsyncDisposable> StartAsync(Strategy strategy, CancellationToken ct)
+        public Task<IEngineSession> StartAsync(Strategy strategy, CancellationToken ct)
         {
             if (strategy.Id == FailToStart) throw new EngineStartException("нет прав");
             _active = strategy.Id;
             Started.Add(strategy.Id);
-            return Task.FromResult<IAsyncDisposable>(new Stop(() => _active = null));
+            return Task.FromResult<IEngineSession>(new Stop(() => _active = null));
         }
 
         public Task<ProbeResult> ProbeAsync(string domain, CancellationToken ct) =>
             Task.FromResult(new ProbeResult(domain, _active is not null && opens(_active, domain), TimeSpan.Zero, 0, null));
 
-        private sealed class Stop(Action a) : IAsyncDisposable
+        private sealed class Stop(Action a) : IEngineSession
         {
+            public bool IsRunning => true;
+
             public ValueTask DisposeAsync()
             {
                 a();

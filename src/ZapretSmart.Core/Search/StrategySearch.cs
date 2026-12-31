@@ -31,8 +31,9 @@ public sealed record SearchResult(
     CandidateScore? Best,
     bool BudgetExhausted)
 {
-    /// <summary>Цели, которые не открыл ни один кандидат: вероятно, блокировка по IP или подмена DNS.</summary>
-    public IReadOnlyList<string> Unreachable => Blocked.Where(t => Ranking.All(s => s.Failed.Contains(t))).ToList();
+    /// <summary>Цели, которые не открылись ни в одной завершённой проверке.</summary>
+    public IReadOnlyList<string> Unreachable =>
+        Ranking.Any(s => s.Error is null) ? Blocked.Where(t => Ranking.All(s => s.Failed.Contains(t))).ToList() : [];
 
     /// <summary>Цели, которые не открылись с лучшим кандидатом, хотя их открывал какой-то другой.</summary>
     public IReadOnlyList<string> MissedByBest => Best is null ? [] : Best.Failed.Except(Unreachable).ToList();
@@ -55,70 +56,110 @@ public sealed class StrategySearch(IEngineHost engine, IProber prober, Func<Time
         if (options.Targets.Count == 0)
             throw new ArgumentException("нужна хотя бы одна цель", nameof(options));
 
+        ct.ThrowIfCancellationRequested();
         var deadline = _clock() + options.TimeBudget;
-        bool OutOfTime() => _clock() >= deadline;
-
-        progress?.Report(new SearchProgress(SearchPhase.Baseline, "Проверка без обхода"));
-        var baseline = await ProbeAllAsync(options.Targets, ct).ConfigureAwait(false);
-        var blocked = baseline.Where(r => !r.Ok).Select(r => r.Domain).ToList();
-        var notBlocked = baseline.Where(r => r.Ok).Select(r => r.Domain).ToList();
-        if (blocked.Count == 0)
-        {
-            progress?.Report(new SearchProgress(SearchPhase.Done, "Все цели открываются без обхода"));
-            return new SearchResult(blocked, notBlocked, [], null, false);
-        }
-
+        using var budget = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        budget.CancelAfter(options.TimeBudget);
+        var token = budget.Token;
         var tested = new Dictionary<string, CandidateScore>();
         var engineFailures = 0;
+        var longestRun = TimeSpan.Zero;
+        var budgetLimited = false;
+        List<string> blocked = [], notBlocked = [];
+        CandidateScore? best = null;
 
-        async Task<CandidateScore?> TestAsync(Candidate c, SearchPhase phase)
+        bool CanExplore()
         {
-            if (tested.ContainsKey(c.Key)) return null;
-            progress?.Report(new SearchProgress(phase, c.Label));
-            var score = await ScoreAsync(c, blocked, ct).ConfigureAwait(false);
-            tested[c.Key] = score;
+            token.ThrowIfCancellationRequested();
+            var remaining = deadline - _clock();
+            // Оставляем время на повторы, как только есть что подтверждать.
+            if (remaining > TimeSpan.Zero && (options.VerifyRounds == 0 || !tested.Values.Any(s => s.Passed > 0)
+                || remaining >= longestRun * (options.VerifyRounds + 1))) return true;
+            budgetLimited = true;
+            return false;
+        }
+
+        async Task<CandidateScore> MeasureAsync(Candidate candidate)
+        {
+            token.ThrowIfCancellationRequested();
+            var start = _clock();
+            var score = await ScoreAsync(candidate, blocked, token).ConfigureAwait(false);
+            token.ThrowIfCancellationRequested();
+            var elapsed = _clock() - start;
+            if (elapsed > longestRun) longestRun = elapsed;
             engineFailures = score.Error is null ? 0 : engineFailures + 1;
             if (engineFailures >= options.MaxEngineFailuresInRow)
-                throw new SearchAbortedException("Движок не запускается: " + score.Error);
-            progress?.Report(new SearchProgress(phase, c.Label, score));
+                throw new SearchAbortedException("Ошибка движка: " + score.Error);
             return score;
         }
 
-        foreach (var c in CandidateGenerator.Explore())
+        async Task TestAsync(Candidate c, SearchPhase phase)
         {
-            if (OutOfTime() || tested.Values.Count(s => s.IsFull) >= options.RefineSeeds) break;
-            await TestAsync(c, SearchPhase.Explore).ConfigureAwait(false);
+            if (tested.ContainsKey(c.Key)) return;
+            progress?.Report(new SearchProgress(phase, c.Label));
+            var score = await MeasureAsync(c).ConfigureAwait(false);
+            tested[c.Key] = score;
+            progress?.Report(new SearchProgress(phase, c.Label, score));
         }
 
-        foreach (var seed in Rank(tested.Values).Where(s => s.Passed > 0).Take(options.RefineSeeds).ToList())
+        async Task<bool> VerifyAsync(CandidateScore contender)
         {
-            foreach (var c in CandidateGenerator.Refine(seed.Candidate))
+            for (var round = 1; round <= options.VerifyRounds; round++)
             {
-                if (OutOfTime()) break;
+                if (_clock() >= deadline) return false;
+                progress?.Report(new SearchProgress(SearchPhase.Verify,
+                    $"{round}/{options.VerifyRounds} · {contender.Candidate.Label}"));
+                var again = await MeasureAsync(contender.Candidate).ConfigureAwait(false);
+                // Даже при том же счёте мог перестать открываться другой файл на том же домене.
+                if (again.Error is not null || again.Failed.Except(contender.Failed).Any()) return false;
+            }
+            return true;
+        }
+
+        try
+        {
+            progress?.Report(new SearchProgress(SearchPhase.Baseline, "Проверка без обхода"));
+            var baseline = await prober.ProbeAllAsync(options.Targets, token).ConfigureAwait(false);
+            blocked = baseline.Where(r => !r.Ok).Select(r => r.Domain).ToList();
+            notBlocked = baseline.Where(r => r.Ok).Select(r => r.Domain).ToList();
+            if (blocked.Count == 0)
+            {
+                ct.ThrowIfCancellationRequested();
+                progress?.Report(new SearchProgress(SearchPhase.Done, "Все цели открываются без обхода"));
+                return new SearchResult(blocked, notBlocked, [], null, false);
+            }
+
+            foreach (var c in CandidateGenerator.Explore())
+            {
+                if (tested.Values.Count(s => s.IsFull) >= options.RefineSeeds || !CanExplore()) break;
+                await TestAsync(c, SearchPhase.Explore).ConfigureAwait(false);
+            }
+
+            var seeds = Rank(tested.Values).Where(s => s.Passed > 0).Take(options.RefineSeeds).ToList();
+            foreach (var c in seeds.SelectMany(seed => CandidateGenerator.Refine(seed.Candidate)))
+            {
+                if (!CanExplore()) break;
                 await TestAsync(c, SearchPhase.Refine).ConfigureAwait(false);
             }
-        }
 
-        var budgetExhausted = OutOfTime();
-        CandidateScore? best = null;
-        foreach (var contender in Rank(tested.Values).Where(s => s.Passed > 0).Take(3).ToList())
-        {
-            progress?.Report(new SearchProgress(SearchPhase.Verify, contender.Candidate.Label));
-            var stable = true;
-            for (var round = 0; round < options.VerifyRounds && stable; round++)
+            foreach (var contender in Rank(tested.Values).Where(s => s.Passed > 0).Take(3))
             {
-                var again = await ScoreAsync(contender.Candidate, blocked, ct).ConfigureAwait(false);
-                stable = again.Passed >= contender.Passed;
-            }
-            if (stable)
-            {
+                if (!await VerifyAsync(contender).ConfigureAwait(false)) continue;
                 best = contender;
                 break;
             }
         }
+        catch (OperationCanceledException) when (budget.IsCancellationRequested && !ct.IsCancellationRequested)
+        {
+            // Таймер прерывает и запуск движка, и чтение ответа. Незавершённый замер не учитываем.
+            budgetLimited = true;
+        }
 
-        var result = new SearchResult(blocked, notBlocked, Rank(tested.Values).ToList(), best, budgetExhausted);
-        progress?.Report(new SearchProgress(SearchPhase.Done, best is null ? "Рабочая стратегия не найдена" : "Найдено: " + best.Candidate.Label));
+        ct.ThrowIfCancellationRequested();
+        var result = new SearchResult(blocked, notBlocked, Rank(tested.Values).ToList(), best, budgetLimited || _clock() >= deadline);
+        var message = best is not null ? "Найдено: " + best.Candidate.Label
+            : result.BudgetExhausted ? "Лимит времени исчерпан" : "Рабочая стратегия не найдена";
+        progress?.Report(new SearchProgress(SearchPhase.Done, message));
         return result;
     }
 
@@ -129,7 +170,7 @@ public sealed class StrategySearch(IEngineHost engine, IProber prober, Func<Time
 
     private async Task<CandidateScore> ScoreAsync(Candidate c, IReadOnlyList<string> targets, CancellationToken ct)
     {
-        IAsyncDisposable session;
+        IEngineSession session;
         try
         {
             session = await engine.StartAsync(CandidateGenerator.ToProbeStrategy(c, SearchOptions.TargetsListId), ct).ConfigureAwait(false);
@@ -141,13 +182,17 @@ public sealed class StrategySearch(IEngineHost engine, IProber prober, Func<Time
 
         IReadOnlyList<ProbeResult> results;
         await using (session.ConfigureAwait(false))
-            results = await ProbeAllAsync(targets, ct).ConfigureAwait(false);
+        {
+            results = await prober.ProbeAllAsync(targets, ct).ConfigureAwait(false);
+            if (!session.IsRunning)
+                return new CandidateScore(c, targets, targets.Count, TimeSpan.Zero, "движок завершился во время проверки");
+        }
 
         var ok = results.Where(r => r.Ok).Select(r => r.Elapsed).Order().ToList();
         var failed = results.Where(r => !r.Ok).Select(r => r.Domain).ToList();
-        return new CandidateScore(c, failed, targets.Count, ok.Count == 0 ? TimeSpan.Zero : ok[ok.Count / 2], null);
+        var middle = ok.Count / 2;
+        var median = ok.Count == 0 ? TimeSpan.Zero : ok.Count % 2 == 1 ? ok[middle]
+            : ok[middle - 1] + (ok[middle] - ok[middle - 1]) / 2;
+        return new CandidateScore(c, failed, targets.Count, median, null);
     }
-
-    private Task<ProbeResult[]> ProbeAllAsync(IReadOnlyList<string> targets, CancellationToken ct) =>
-        Task.WhenAll(targets.Select(t => prober.ProbeAsync(t, ct)));
 }

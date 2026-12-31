@@ -14,13 +14,16 @@ public class StrategySearchTests
         public FakeNetwork(Dictionary<string, Func<Candidate?, bool>> rules) => _rules = rules;
 
         public int Starts { get; private set; }
+        public bool IsActive => _active is not null;
+        public bool ExitDuringProbe { get; init; }
+        public Func<string, TimeSpan>? Latency { get; init; }
         public TimeSpan Now { get; private set; }
         public TimeSpan CostPerStart { get; init; } = TimeSpan.FromSeconds(3);
         public Func<Candidate, int, bool>? FailStart { get; init; }
         public Func<Candidate, int, bool>? Flaky { get; init; }
         public List<string> Log { get; } = [];
 
-        public Task<IAsyncDisposable> StartAsync(Strategy strategy, CancellationToken ct)
+        public Task<IEngineSession> StartAsync(Strategy strategy, CancellationToken ct)
         {
             ct.ThrowIfCancellationRequested();
             Assert.Empty(StrategyValidator.Validate(strategy));
@@ -33,7 +36,7 @@ public class StrategySearchTests
             _active = c;
             // Нормализуем сами, а не через Candidate.Key: тест проверяет именно дедупликацию по ключу.
             Log.Add(string.Join(' ', args.Order(StringComparer.Ordinal)));
-            return Task.FromResult<IAsyncDisposable>(new Stop(() => _active = null));
+            return Task.FromResult<IEngineSession>(new Stop(() => _active = null, !ExitDuringProbe));
         }
 
         public Task<ProbeResult> ProbeAsync(string domain, CancellationToken ct)
@@ -41,11 +44,14 @@ public class StrategySearchTests
             ct.ThrowIfCancellationRequested();
             var ok = _rules[domain](_active);
             if (ok && _active is not null && Flaky?.Invoke(_active, Log.Count(k => k == string.Join(' ', _active.Args.Order(StringComparer.Ordinal)))) == true) ok = false;
-            return Task.FromResult(new ProbeResult(domain, ok, TimeSpan.FromMilliseconds(ok ? 100 + _active?.Args.Count ?? 0 : 0), 0, ok ? null : "таймаут"));
+            var elapsed = Latency?.Invoke(domain) ?? TimeSpan.FromMilliseconds(ok ? 100 + _active?.Args.Count ?? 0 : 0);
+            return Task.FromResult(new ProbeResult(domain, ok, elapsed, 0, ok ? null : "таймаут"));
         }
 
-        private sealed class Stop(Action a) : IAsyncDisposable
+        private sealed class Stop(Action a, bool running) : IEngineSession
         {
+            public bool IsRunning => running;
+
             public ValueTask DisposeAsync()
             {
                 a();
@@ -149,6 +155,129 @@ public class StrategySearchTests
         var r = await Run(net, TimeSpan.FromSeconds(35), "a.com");
         Assert.True(r.BudgetExhausted);
         Assert.Equal(4, r.Ranking.Count);
+    }
+
+    [Fact]
+    public async Task VerificationMustConfirmTheSamePathsEvenWithEqualScores()
+    {
+        var verifying = false;
+        var net = new FakeNetwork(new()
+        {
+            ["example.org/A"] = c => c is not null && !verifying,
+            ["example.org/a"] = c => c is not null && verifying,
+        });
+        var progress = new SyncProgress(p => { if (p.Phase == SearchPhase.Verify) verifying = true; });
+        var result = await new StrategySearch(net, net, () => net.Now).RunAsync(
+            new SearchOptions { Targets = ["example.org/A", "example.org/a"] }, progress, CancellationToken.None);
+        Assert.True(verifying);
+        Assert.All(result.Ranking, s => Assert.Equal(1, s.Passed));
+        Assert.Null(result.Best);
+    }
+
+    [Fact]
+    public async Task LeavesTimeForVerificationAndCalculatesEvenMedian()
+    {
+        var net = new FakeNetwork(new() { ["a.com"] = c => c is not null, ["b.com"] = c => c is not null })
+        {
+            CostPerStart = TimeSpan.FromSeconds(10),
+            Latency = target => TimeSpan.FromMilliseconds(target == "a.com" ? 40 : 120),
+        };
+        var r = await Run(net, TimeSpan.FromSeconds(35), "a.com", "b.com");
+        Assert.Single(r.Ranking);
+        Assert.Equal(3, net.Starts);
+        Assert.Equal(TimeSpan.FromMilliseconds(80), r.Best!.MedianLatency);
+        Assert.False(net.IsActive);
+    }
+
+    [Fact]
+    public async Task NoWinnerWhenBudgetRunsOutBetweenVerificationRounds()
+    {
+        var net = new FakeNetwork(new() { ["a.com"] = c => c is not null })
+        {
+            CostPerStart = TimeSpan.FromSeconds(10),
+        };
+        var r = await Run(net, TimeSpan.FromSeconds(20), "a.com");
+        Assert.True(r.BudgetExhausted);
+        Assert.Null(r.Best);
+        Assert.Equal(2, net.Starts);
+        Assert.False(net.IsActive);
+    }
+
+    [Fact]
+    public async Task RepeatedEngineFailuresAbortDuringVerificationToo()
+    {
+        var verifying = false;
+        var net = new FakeNetwork(new() { ["a.com"] = c => c is not null })
+        {
+            FailStart = (_, _) => verifying,
+        };
+        var progress = new SyncProgress(p => { if (p.Phase == SearchPhase.Verify) verifying = true; });
+        await Assert.ThrowsAsync<SearchAbortedException>(() => new StrategySearch(net, net, () => net.Now)
+            .RunAsync(new SearchOptions { Targets = ["a.com"] }, progress, CancellationToken.None));
+    }
+
+    private sealed class WaitingProber(FakeNetwork net, bool waitOnBaseline) : IProber
+    {
+        public async Task<ProbeResult> ProbeAsync(string domain, CancellationToken ct)
+        {
+            if (waitOnBaseline || net.IsActive)
+                await Task.Delay(Timeout.InfiniteTimeSpan, ct);
+            return await net.ProbeAsync(domain, ct);
+        }
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task DeadlineCancelsAnInFlightProbeWithoutScoringIt(bool duringBaseline)
+    {
+        var net = new FakeNetwork(new() { ["a.com"] = _ => false });
+        var search = new StrategySearch(net, new WaitingProber(net, duringBaseline));
+        var result = await search.RunAsync(new SearchOptions
+        {
+            Targets = ["a.com"], TimeBudget = TimeSpan.FromMilliseconds(500),
+        }, null, CancellationToken.None).WaitAsync(TimeSpan.FromSeconds(10));
+        Assert.True(result.BudgetExhausted);
+        Assert.Equal(duringBaseline ? 0 : 1, net.Starts);
+        Assert.Empty(result.Ranking);
+        Assert.Empty(result.Unreachable);
+        Assert.Null(result.Best);
+        Assert.False(net.IsActive);
+    }
+
+    private sealed class CountingProber : IProber
+    {
+        private int _active;
+        public System.Collections.Concurrent.ConcurrentBag<int> Counts { get; } = [];
+
+        public async Task<ProbeResult> ProbeAsync(string domain, CancellationToken ct)
+        {
+            Counts.Add(Interlocked.Increment(ref _active));
+            await Task.Delay(10, ct);
+            Interlocked.Decrement(ref _active);
+            return new ProbeResult(domain, true, TimeSpan.Zero, 0, null);
+        }
+    }
+
+    [Fact]
+    public async Task LongTargetListIsBoundedAndKeepsInputOrder()
+    {
+        var prober = new CountingProber();
+        var targets = Enumerable.Range(1, 50).Select(i => $"a{i}.example.org").ToArray();
+        var result = await new StrategySearch(new FakeNetwork(new()), prober)
+            .RunAsync(new SearchOptions { Targets = targets }, null, CancellationToken.None);
+        Assert.InRange(prober.Counts.Max(), 1, 16);
+        Assert.Equal(targets, result.NotBlocked);
+    }
+
+    [Fact]
+    public async Task StoppedEngineCannotReceiveCreditForSuccessfulRequests()
+    {
+        var net = new FakeNetwork(new() { ["a.com"] = c => c is not null }) { ExitDuringProbe = true };
+        var e = await Assert.ThrowsAsync<SearchAbortedException>(() => Run(net, null, "a.com"));
+        Assert.Contains("завершился во время проверки", e.Message);
+        Assert.Equal(3, net.Starts);
+        Assert.False(net.IsActive);
     }
 
     [Fact]
