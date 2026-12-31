@@ -91,7 +91,8 @@ public sealed partial class SearchViewModel : ObservableObject, IDisposable
     public string SaveLabel => IsMetaMode ? "Сохранить для раздачи" : "Сохранить стратегию";
     public bool ShowUdpOptions => Best is not null && !IsMetaMode;
 
-    public string QuestHosts => SearchTargets.DisplayList(MetaQuest.Targets);
+    public string QuestHosts => string.Join(", ", MetaQuest.Hosts);
+    public ShareViewModel Share => _main.Share;
 
     partial void OnIsMetaModeChanged(bool value)
     {
@@ -193,7 +194,8 @@ public sealed partial class SearchViewModel : ObservableObject, IDisposable
 
             _tempDir = Path.Combine(Path.GetTempPath(), "ZapretSmart-search-" + Guid.NewGuid().ToString("N")[..8]);
             Directory.CreateDirectory(_tempDir);
-            await File.WriteAllLinesAsync(Path.Combine(_tempDir, SearchOptions.TargetsListId + ".txt"), SearchTargets.Hosts(targets));
+            await File.WriteAllLinesAsync(Path.Combine(_tempDir, SearchOptions.TargetsListId + ".txt"),
+                IsMetaMode ? MetaQuest.Hosts : SearchTargets.Hosts(targets), _cts.Token);
 
             var layout = _main.Paths.Layout with { ListsDir = _tempDir, IpsetsDir = _tempDir };
             _host = new WinwsEngineHost(_main.Paths.EngineExe, layout, EngineReadyTimeout);
@@ -201,7 +203,11 @@ public sealed partial class SearchViewModel : ObservableObject, IDisposable
             proxy?.Start();
             var prober = proxy is null ? new HttpsProber(ProbeTimeout) : MetaQuest.CreateProber(proxy, ProbeTimeout);
             var search = new StrategySearch(_host, prober);
-            var progress = new Progress<SearchProgress>(OnProgress);
+            var run = _cts;
+            var progress = new Progress<SearchProgress>(p =>
+            {
+                if (_cts == run && !HasResult) OnProgress(p);
+            });
 
             var result = await Task.Run(() => search.RunAsync(options, progress, _cts.Token));
             ApplyResult(result, targets);
@@ -263,12 +269,12 @@ public sealed partial class SearchViewModel : ObservableObject, IDisposable
             ? CandidateGenerator.ToProbeStrategy(Best!.Candidate, id) with
             {
                 Id = id, Name = name,
-                Description = $"Meta Quest · HTTPS через прокси, {Best.Passed}/{Best.Total} адресов. {Best.Candidate.Label}. Проверено на ПК {DateTime.Now:dd.MM.yyyy}.",
+                Description = $"Meta Quest · HTTPS через прокси, {Best.Passed}/{Best.Total} проверок. {Best.Candidate.Label}. Проверено на ПК {DateTime.Now:dd.MM.yyyy}.",
             }
             : BuildRegularStrategy(id, name);
         try
         {
-            _main.ListStore.WriteHostlist(id, SearchTargets.Hosts(IsMetaMode ? MetaQuest.Targets : _blocked));
+            _main.ListStore.WriteHostlist(id, IsMetaMode ? MetaQuest.Hosts : SearchTargets.Hosts(_blocked));
             _main.UserStrategies.Save(strategy);
         }
         catch (Exception e) when (e is StrategyRejectedException or IOException or UnauthorizedAccessException)
@@ -286,7 +292,7 @@ public sealed partial class SearchViewModel : ObservableObject, IDisposable
                 return;
             }
             _main.Share.Strategy = saved;
-            Summary += $"\n«{name}» выбрана для раздачи. Проверьте её в настройках в разделе «Раздача на телефон».";
+            Summary += $"\n«{name}» выбрана для раздачи. Стратегия браузера на ПК не изменилась.";
             return;
         }
         _main.ReloadStrategies(id);
@@ -313,15 +319,14 @@ public sealed partial class SearchViewModel : ObservableObject, IDisposable
 
     private void OnProgress(SearchProgress p)
     {
-        SetStep(p.Phase switch
+        if (p.Phase == SearchPhase.Done) return;
+        foreach (var step in Steps)
         {
-            SearchPhase.Baseline => 1,
-            SearchPhase.Explore => 2,
-            SearchPhase.Refine => 3,
-            SearchPhase.Verify => 4,
-            SearchPhase.Done => Steps.Count + 1,
-            _ => Steps.FirstOrDefault(s => s.IsActive)?.Number ?? 0,
-        });
+            var current = step.Number == (int)p.Phase + 1;
+            if (step.IsActive && !current) step.IsDone = true;
+            step.IsActive = current;
+        }
+        if (IsMetaMode && p.Baseline is not null) Summary = QuestBaseline(p.Baseline);
         Phase = p.Phase switch
         {
             SearchPhase.Baseline => "Проверка без обхода",
@@ -333,26 +338,43 @@ public sealed partial class SearchViewModel : ObservableObject, IDisposable
         if (p.Tested is not null) Tested.Insert(0, ScoreRow.From(p.Tested));
     }
 
+    private static string QuestBaseline(IReadOnlyList<ProbeResult> results)
+    {
+        var store = results.FirstOrDefault(r => r.Domain == MetaQuest.Store);
+        if (store is null) return "";
+        var page = store.Ok ? "HTML, CSS и JavaScript загружены" : store.Error ?? "ошибка загрузки";
+        var other = results.Where(r => r.Domain != MetaQuest.Store)
+            .Select(r => $"{SearchTargets.Host(r.Domain)} — " + (r.Ok ? $"HTTP {r.HttpStatus}" : "нет ответа"));
+        return "До подбора · " + page + ".\n" + string.Join(", ", other)
+            + (results.Any(r => r.Domain == "graph.oculus.com" && r.HttpStatus == 400)
+                ? "\nAPI может отвечать 400 на проверку без параметров." : "");
+    }
+
     public void ApplyResult(SearchResult r, IReadOnlyList<string> targets)
     {
         HasResult = true;
-        SetStep(Steps.Count + 1);
+        Phase = r.Message;
+        foreach (var step in Steps)
+        {
+            step.IsActive = false;
+            step.IsDone = r.CompletedPhases.Contains((SearchPhase)(step.Number - 1));
+        }
         Best = r.Best;
         _blocked = r.Blocked;
         var lines = new List<string>();
         if (IsMetaMode)
         {
-            if (r.NotBlocked.Count > 0)
-                lines.Add("Отвечали без стратегии: " + SearchTargets.DisplayList(r.NotBlocked));
+            Phase = r.Best is not null ? "Вариант для проверки на Quest" : "Нет подтверждённого варианта для Quest";
+            if (r.Baseline.Count > 0) lines.Add(QuestBaseline(r.Baseline));
+            if (r.Blocked.Count == 0 && r.NotBlocked.Count > 0)
+                lines.Add("Проверки на ПК прошли и без стратегии. Улучшение на шлеме не подтверждено.");
             if (r.Best is { IsFull: true } best)
-                lines.Add($"Meta Quest · {best.Passed}/{best.Total} адресов, {best.MedianLatency.TotalMilliseconds:0} мс. Оба повтора прошли через локальный прокси.");
-            else if (r.Blocked.Count == 0 && !r.BudgetExhausted)
-                lines.Add("Все узлы доступны с ПК. Проверьте, использует ли шлем прокси раздачи. Доступ к аккаунту и играм поиск не проверяет.");
+                lines.Add($"{best.Candidate.Label} · {best.Passed}/{best.Total} проверок, {best.MedianLatency.TotalMilliseconds:0} мс. Два повтора прошли на ПК. После сохранения проверьте магазин в шлеме.");
             else
             {
-                lines.Add("Подтвердить все адреса Meta Quest не удалось. Частичный результат не сохраняется.");
+                lines.Add("Подтвердить весь набор проверок не удалось. Частичный результат не сохраняется.");
                 if (r.Unreachable.Count > 0)
-                    lines.Add("Не ответили ни разу: " + SearchTargets.DisplayList(r.Unreachable));
+                    lines.Add("Не прошли проверку ни разу: " + SearchTargets.DisplayList(r.Unreachable));
             }
             if (r.BudgetExhausted) lines.Add("Поиск ограничен по времени.");
             Summary = string.Join('\n', lines);

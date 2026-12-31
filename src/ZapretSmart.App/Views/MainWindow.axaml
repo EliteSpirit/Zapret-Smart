@@ -356,10 +356,17 @@
                     <StackPanel Spacing="6" IsVisible="{Binding IsMetaMode}">
                       <TextBlock Classes="title" Text="Проверка для Quest 3 и 3S" />
                       <TextBlock Classes="muted" TextWrapping="Wrap"
-                                 Text="ПК проверит страницу магазина и связь с серверами входа, API и загрузок через локальный HTTP-прокси. Для сохранения должны ответить все четыре адреса в двух повторах." />
+                                 Text="Поиск проверит страницу магазина, один файл стилей и один скрипт, затем сравнит стратегии даже при успешной загрузке. Ответы серверов входа, API и загрузок показывают только наличие связи." />
                       <TextBlock Classes="caption" TextWrapping="Wrap" Text="{Binding QuestHosts}" />
                       <TextBlock Classes="muted" TextWrapping="Wrap"
-                                 Text="Шлем должен использовать прокси раздачи. Одного подключения к Wi-Fi недостаточно. Вход в аккаунт, регион магазина и игровой UDP-трафик здесь не проверяются." />
+                                 Text="Поиск на ПК не проверяет отрисовку страницы и работу магазина в шлеме. Для раздачи Quest должен использовать HTTP-прокси." />
+                      <TextBlock Classes="caption" IsVisible="{Binding !Share.IsEnabled}" TextWrapping="Wrap"
+                                 Text="Раздача сейчас выключена. Сохранение стратегии само её не включает." />
+                      <StackPanel Spacing="2" IsVisible="{Binding Share.IsEnabled}">
+                        <TextBlock Classes="caption" TextWrapping="Wrap" Text="{Binding Share.Status}" />
+                        <TextBlock Classes="caption" TextWrapping="Wrap" Text="{Binding Share.LastClient}"
+                                   IsVisible="{Binding Share.LastClient, Converter={x:Static StringConverters.IsNotNullOrEmpty}}" />
+                      </StackPanel>
                     </StackPanel>
                     <StackPanel Spacing="6" IsVisible="{Binding !IsMetaMode}">
                       <TextBlock Classes="caption" Text="Сервисы: сайт вместе с его CDN (видео, картинки, вложения часто режут отдельно от сайта)" TextWrapping="Wrap" />

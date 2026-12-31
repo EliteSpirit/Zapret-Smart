@@ -275,7 +275,9 @@ public sealed class EditorTests : IDisposable
         var profile = Assert.Single(saved.Profiles);
         Assert.False(profile.AutoHostlist);
         Assert.Equal(saved.Id, Assert.Single(profile.Hostlists));
-        Assert.Equal(SearchTargets.Hosts(MetaQuest.Targets), File.ReadAllLines(vm.Paths.Layout.HostlistPath(saved.Id)));
+        var hosts = File.ReadAllLines(vm.Paths.Layout.HostlistPath(saved.Id));
+        Assert.Equal(MetaQuest.Hosts, hosts);
+        Assert.Contains("static.xx.fbcdn.net", hosts);
         Assert.Null(UdpProfiles.UpgradeFoundStrategy(saved));
         Assert.Equal(originalId, vm.SelectedStrategy!.Strategy.Id);
         Assert.False(vm.Share.IsEnabled);
@@ -288,6 +290,32 @@ public sealed class EditorTests : IDisposable
         Assert.False(search.CurrentOptions().RequireAllTargets);
         Assert.Null(search.Best);
         Assert.False(search.SaveResultCommand.CanExecute(null));
+    }
+
+    [AvaloniaFact]
+    public void QuestReportsWhatWasActuallyTestedAndDoesNotPromiseTheStoreWorks()
+    {
+        using var vm = CreateVm();
+        var search = vm.Search;
+        search.IsMetaMode = true;
+        var best = FoundResult().Best! with { Total = MetaQuest.Targets.Count };
+        search.ApplyResult(new SearchResult([], MetaQuest.Targets, [best], best, false)
+        {
+            CompletedPhases = new HashSet<SearchPhase> { SearchPhase.Baseline, SearchPhase.Explore, SearchPhase.Verify },
+        }, MetaQuest.Targets);
+        Assert.Contains("проверки на Quest", search.Phase);
+        Assert.Contains("Улучшение на шлеме не подтверждено", search.Summary);
+        Assert.True(search.SaveResultCommand.CanExecute(null));
+        Assert.Equal([true, true, false, true], search.Steps.Select(s => s.IsDone));
+
+        search.ApplyResult(new SearchResult([MetaQuest.Store], [], [], null, true)
+        {
+            CompletedPhases = new HashSet<SearchPhase> { SearchPhase.Baseline },
+            Baseline = [new ProbeResult(MetaQuest.Store, false, TimeSpan.Zero, 123, "CSS · static.xx.fbcdn.net — таймаут")],
+        }, MetaQuest.Targets);
+        Assert.Contains("CSS · static.xx.fbcdn.net", search.Summary);
+        Assert.False(search.SaveResultCommand.CanExecute(null));
+        Assert.Equal([true, false, false, false], search.Steps.Select(s => s.IsDone));
     }
 
     [AvaloniaFact]

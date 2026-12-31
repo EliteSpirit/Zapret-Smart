@@ -23,19 +23,16 @@ public class MetaQuestTests
     }
 
     [Theory]
-    [InlineData(MetaQuest.Store, 200, 4096, true)]
-    [InlineData(MetaQuest.Store, 200, 0, false)]
-    [InlineData(MetaQuest.Store, 302, 0, false)]
-    [InlineData(MetaQuest.Store, 403, 120, false)]
     [InlineData(MetaQuest.SignIn, 403, 200, false)]
     [InlineData(MetaQuest.SignIn, 302, 0, true)]
     [InlineData("graph.oculus.com", 400, 144, true)]
     [InlineData("securecdn.oculus.com", 301, 0, true)]
     [InlineData("securecdn.oculus.com", 429, 0, false)]
     [InlineData("graph.oculus.com", 503, 400, false)]
-    public async Task DistinguishesStorePageFromServiceReachability(string target, int status, long bytes, bool accepted)
+    public async Task ChecksServiceReachabilityWithoutLoggingIn(string target, int status, long bytes, bool accepted)
     {
-        var prober = new MetaQuest.QuestProber(new Reply(status, bytes));
+        var prober = new MetaQuest.QuestProber(new Reply(status, bytes),
+            new QuestStoreProbe(() => throw new InvalidOperationException(), TimeSpan.FromSeconds(5)));
         if (accepted)
             Assert.True((await prober.ProbeAsync(target, CancellationToken.None)).Ok);
         else
@@ -46,8 +43,10 @@ public class MetaQuestTests
         }
     }
 
-    [Fact]
-    public async Task UsesShareProxyForConnectWithoutContactingExternalServers()
+    [Theory]
+    [InlineData("store.example.invalid")]
+    [InlineData(MetaQuest.Store)]
+    public async Task UsesShareProxyForConnectWithoutContactingExternalServers(string target)
     {
         string? resolved = null;
         await using var proxy = new ShareProxy(new ShareProxyOptions
@@ -61,8 +60,8 @@ public class MetaQuestTests
         });
         proxy.Start();
         var prober = MetaQuest.CreateProber(proxy, TimeSpan.FromSeconds(5));
-        var result = await prober.ProbeAsync("store.example.invalid", CancellationToken.None);
-        Assert.Equal("store.example.invalid", resolved);
+        var result = await prober.ProbeAsync(target, CancellationToken.None);
+        Assert.Equal(SearchTargets.Host(target), resolved);
         Assert.False(result.Ok);
         Assert.Equal(1, Assert.Single(proxy.TakeTallies()).Tally.NameNotFound);
     }

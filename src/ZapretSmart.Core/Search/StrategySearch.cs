@@ -10,7 +10,10 @@ public sealed record CandidateScore(Candidate Candidate, IReadOnlyList<string> F
     public bool IsFull => Total > 0 && Failed.Count == 0;
 }
 
-public sealed record SearchProgress(SearchPhase Phase, string Message, CandidateScore? Tested = null);
+public sealed record SearchProgress(SearchPhase Phase, string Message, CandidateScore? Tested = null)
+{
+    public IReadOnlyList<ProbeResult>? Baseline { get; init; }
+}
 
 public sealed record SearchOptions
 {
@@ -22,6 +25,8 @@ public sealed record SearchOptions
     public int VerifyRounds { get; init; } = 2;
     /// <summary>Проверять весь набор, включая доступные изначально адреса. Частичный успех не засчитывать.</summary>
     public bool RequireAllTargets { get; init; }
+    /// <summary>Сетевые проверки на ПК не доказывают, что приложение на другом устройстве работает.</summary>
+    public bool ContinueAfterSuccessfulBaseline { get; init; }
     /// <summary>Сколько подряд неудачных запусков движка считать поломкой, а не свойством кандидата.</summary>
     public int MaxEngineFailuresInRow { get; init; } = 3;
 }
@@ -33,6 +38,12 @@ public sealed record SearchResult(
     CandidateScore? Best,
     bool BudgetExhausted)
 {
+    public IReadOnlyList<ProbeResult> Baseline { get; init; } = [];
+    public IReadOnlySet<SearchPhase> CompletedPhases { get; init; } = new HashSet<SearchPhase>();
+    public string Message => Best is not null ? (Blocked.Count == 0 ? "Вариант для проверки: " : "Найдено: ") + Best.Candidate.Label
+        : BudgetExhausted ? "Лимит времени исчерпан"
+        : Blocked.Count == 0 && Ranking.Count == 0 ? "Все цели открываются без обхода" : "Рабочая стратегия не найдена";
+
     /// <summary>Цели, которые не открылись ни в одной завершённой проверке.</summary>
     public IReadOnlyList<string> Unreachable =>
         Ranking.Any(s => s.Error is null) ? Blocked.Where(t => Ranking.All(s => s.Failed.Contains(t))).ToList() : [];
@@ -71,6 +82,8 @@ public sealed class StrategySearch(IEngineHost engine, IProber prober, Func<Time
         var longestRun = TimeSpan.Zero;
         var budgetLimited = false;
         List<string> blocked = [], notBlocked = [];
+        ProbeResult[] baseline = [];
+        var completed = new HashSet<SearchPhase>();
         CandidateScore? best = null;
 
         bool Eligible(CandidateScore score) => options.RequireAllTargets ? score.IsFull : score.Passed > 0;
@@ -90,7 +103,7 @@ public sealed class StrategySearch(IEngineHost engine, IProber prober, Func<Time
         {
             token.ThrowIfCancellationRequested();
             var start = _clock();
-            var targets = options.RequireAllTargets ? options.Targets : blocked;
+            var targets = options.RequireAllTargets || blocked.Count == 0 ? options.Targets : blocked;
             var score = await ScoreAsync(candidate, targets, token).ConfigureAwait(false);
             token.ThrowIfCancellationRequested();
             var elapsed = _clock() - start;
@@ -107,6 +120,7 @@ public sealed class StrategySearch(IEngineHost engine, IProber prober, Func<Time
             progress?.Report(new SearchProgress(phase, c.Label));
             var score = await MeasureAsync(c).ConfigureAwait(false);
             tested[c.Key] = score;
+            completed.Add(phase);
             progress?.Report(new SearchProgress(phase, c.Label, score));
         }
 
@@ -127,15 +141,17 @@ public sealed class StrategySearch(IEngineHost engine, IProber prober, Func<Time
         try
         {
             progress?.Report(new SearchProgress(SearchPhase.Baseline, "Проверка без обхода"));
-            var baseline = await prober.ProbeAllAsync(options.Targets, token).ConfigureAwait(false);
+            baseline = await prober.ProbeAllAsync(options.Targets, token).ConfigureAwait(false);
+            completed.Add(SearchPhase.Baseline);
             blocked = baseline.Where(r => !r.Ok).Select(r => r.Domain).ToList();
             notBlocked = baseline.Where(r => r.Ok).Select(r => r.Domain).ToList();
-            if (blocked.Count == 0)
+            if (blocked.Count == 0 && !options.ContinueAfterSuccessfulBaseline)
             {
                 ct.ThrowIfCancellationRequested();
                 progress?.Report(new SearchProgress(SearchPhase.Done, "Все цели открываются без обхода"));
-                return new SearchResult(blocked, notBlocked, [], null, false);
+                return new SearchResult(blocked, notBlocked, [], null, false) { Baseline = baseline, CompletedPhases = completed };
             }
+            progress?.Report(new SearchProgress(SearchPhase.Baseline, "Исходная проверка завершена") { Baseline = baseline });
 
             foreach (var c in CandidateGenerator.Explore())
             {
@@ -153,6 +169,7 @@ public sealed class StrategySearch(IEngineHost engine, IProber prober, Func<Time
             foreach (var contender in Rank(tested.Values).Where(Eligible).Take(3))
             {
                 if (!await VerifyAsync(contender).ConfigureAwait(false)) continue;
+                if (options.VerifyRounds > 0) completed.Add(SearchPhase.Verify);
                 best = contender;
                 break;
             }
@@ -164,10 +181,9 @@ public sealed class StrategySearch(IEngineHost engine, IProber prober, Func<Time
         }
 
         ct.ThrowIfCancellationRequested();
-        var result = new SearchResult(blocked, notBlocked, Rank(tested.Values).ToList(), best, budgetLimited || _clock() >= deadline);
-        var message = best is not null ? "Найдено: " + best.Candidate.Label
-            : result.BudgetExhausted ? "Лимит времени исчерпан" : "Рабочая стратегия не найдена";
-        progress?.Report(new SearchProgress(SearchPhase.Done, message));
+        var result = new SearchResult(blocked, notBlocked, Rank(tested.Values).ToList(), best, budgetLimited || _clock() >= deadline)
+            { Baseline = baseline, CompletedPhases = completed };
+        progress?.Report(new SearchProgress(SearchPhase.Done, result.Message));
         return result;
     }
 

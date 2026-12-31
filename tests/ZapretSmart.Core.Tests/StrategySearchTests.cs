@@ -271,6 +271,36 @@ public class StrategySearchTests
     }
 
     [Fact]
+    public async Task QuestRunsCandidatesAndRepeatsEvenWhenAllPcChecksPass()
+    {
+        var net = new FakeNetwork(MetaQuest.Targets.ToDictionary(t => t, _ => (Func<Candidate?, bool>)(_ => true)));
+        var progress = new List<SearchProgress>();
+        var result = await new StrategySearch(net, net, () => net.Now).RunAsync(
+            MetaQuest.Options(TimeSpan.FromMinutes(6)), new SyncProgress(progress.Add), CancellationToken.None);
+        Assert.Empty(result.Blocked);
+        Assert.Equal(MetaQuest.Targets, result.NotBlocked);
+        Assert.Equal(4, result.Baseline.Count);
+        Assert.NotEmpty(result.Ranking);
+        Assert.True(result.Best!.IsFull);
+        Assert.Equal(result.Ranking.Count + 2, net.Starts);
+        Assert.Contains(SearchPhase.Verify, result.CompletedPhases);
+        Assert.Equal(2, progress.Count(p => p.Phase == SearchPhase.Verify));
+        Assert.DoesNotContain("Все цели открываются", progress.Last().Message);
+    }
+
+    [Fact]
+    public async Task HealthyQuestBaselineCannotStandInForAFailedCandidate()
+    {
+        var net = new FakeNetwork(MetaQuest.Targets.ToDictionary(t => t, _ => (Func<Candidate?, bool>)(c => c is null)));
+        var result = await new StrategySearch(net, net, () => net.Now).RunAsync(
+            MetaQuest.Options(TimeSpan.FromMinutes(6)), null, CancellationToken.None);
+        Assert.Empty(result.Blocked);
+        Assert.Null(result.Best);
+        Assert.NotEmpty(result.Ranking);
+        Assert.DoesNotContain(SearchPhase.Verify, result.CompletedPhases);
+    }
+
+    [Fact]
     public async Task QuestRejectsTradeOffWithPreviouslyAvailableSite()
     {
         var net = new FakeNetwork(MetaQuest.Targets.ToDictionary(t => t,

@@ -694,7 +694,7 @@ public sealed class InterfaceTests : IDisposable
     }
 
     [AvaloniaFact]
-    public void SearchStepsFollowProgressAndFinishTogether()
+    public void SearchStepsDoNotMarkSkippedPhasesAsCompleted()
     {
         var search = CreateVm().Search;
         Assert.All(search.Steps, s => Assert.False(s.IsActive || s.IsDone));
@@ -703,8 +703,11 @@ public sealed class InterfaceTests : IDisposable
         Assert.Equal([true, true, false, false], search.Steps.Select(s => s.IsDone));
         Assert.Equal([false, false, true, false], search.Steps.Select(s => s.IsActive));
 
-        search.ApplyResult(new SearchResult([], ["example.com"], [], null, false), ["example.com"]);
-        Assert.All(search.Steps, s => Assert.True(s.IsDone));
+        search.ApplyResult(new SearchResult([], ["example.com"], [], null, false)
+        {
+            CompletedPhases = new HashSet<SearchPhase> { SearchPhase.Baseline },
+        }, ["example.com"]);
+        Assert.Equal([true, false, false, false], search.Steps.Select(s => s.IsDone));
         Assert.All(search.Steps, s => Assert.False(s.IsActive));
     }
 
