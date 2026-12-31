@@ -312,6 +312,35 @@ public sealed class InterfaceTests : IDisposable
         return sb.ToString();
     }
 
+    [AvaloniaFact]
+    public void QuestModeReplacesOnlyTheNormalSearchEditor()
+    {
+        using var vm = CreateVm();
+        var window = new MainWindow { DataContext = vm };
+        window.Show();
+        try
+        {
+            var tabs = window.GetVisualDescendants().OfType<TabControl>().Single();
+            tabs.SelectedIndex = 2;
+            Pump();
+            var toggle = window.GetVisualDescendants().OfType<CheckBox>()
+                .Single(c => c.Content?.ToString() == "Meta Quest · магазин и раздача");
+            var editor = window.GetVisualDescendants().OfType<TextBox>().Single(c => c.Text == vm.Search.TargetsText);
+            Assert.True(editor.IsEffectivelyVisible);
+            toggle.IsChecked = true;
+            Pump();
+            Assert.True(vm.Search.IsMetaMode);
+            Assert.False(editor.IsEffectivelyVisible);
+            Assert.Contains(window.GetVisualDescendants().OfType<TextBlock>(),
+                c => c.IsEffectivelyVisible && c.Text == vm.Search.QuestHosts);
+            Assert.NotNull(window.CaptureRenderedFrame());
+            toggle.IsChecked = false;
+            Pump();
+            Assert.True(editor.IsEffectivelyVisible);
+        }
+        finally { window.Close(); }
+    }
+
     /// <summary>
     /// Поиск по умолчанию проверяет сервисы вместе с CDN. Галка сервиса убирает и возвращает все его адреса,
     /// а ручная правка списка снимает галку; путь к файлу не теряет заглавные буквы.

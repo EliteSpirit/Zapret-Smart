@@ -20,6 +20,8 @@ public sealed record SearchOptions
     public TimeSpan TimeBudget { get; init; } = TimeSpan.FromMinutes(6);
     public int RefineSeeds { get; init; } = 2;
     public int VerifyRounds { get; init; } = 2;
+    /// <summary>Проверять весь набор, включая доступные изначально адреса. Частичный успех не засчитывать.</summary>
+    public bool RequireAllTargets { get; init; }
     /// <summary>Сколько подряд неудачных запусков движка считать поломкой, а не свойством кандидата.</summary>
     public int MaxEngineFailuresInRow { get; init; } = 3;
 }
@@ -39,7 +41,10 @@ public sealed record SearchResult(
     public IReadOnlyList<string> MissedByBest => Best is null ? [] : Best.Failed.Except(Unreachable).ToList();
 }
 
-public sealed class SearchAbortedException(string message) : Exception(message);
+public sealed class SearchAbortedException(string message, bool engineError = false) : Exception(message)
+{
+    public bool EngineError { get; } = engineError;
+}
 
 public sealed class StrategySearch(IEngineHost engine, IProber prober, Func<TimeSpan>? clock = null)
 {
@@ -68,12 +73,14 @@ public sealed class StrategySearch(IEngineHost engine, IProber prober, Func<Time
         List<string> blocked = [], notBlocked = [];
         CandidateScore? best = null;
 
+        bool Eligible(CandidateScore score) => options.RequireAllTargets ? score.IsFull : score.Passed > 0;
+
         bool CanExplore()
         {
             token.ThrowIfCancellationRequested();
             var remaining = deadline - _clock();
             // Оставляем время на повторы, как только есть что подтверждать.
-            if (remaining > TimeSpan.Zero && (options.VerifyRounds == 0 || !tested.Values.Any(s => s.Passed > 0)
+            if (remaining > TimeSpan.Zero && (options.VerifyRounds == 0 || !tested.Values.Any(Eligible)
                 || remaining >= longestRun * (options.VerifyRounds + 1))) return true;
             budgetLimited = true;
             return false;
@@ -83,13 +90,14 @@ public sealed class StrategySearch(IEngineHost engine, IProber prober, Func<Time
         {
             token.ThrowIfCancellationRequested();
             var start = _clock();
-            var score = await ScoreAsync(candidate, blocked, token).ConfigureAwait(false);
+            var targets = options.RequireAllTargets ? options.Targets : blocked;
+            var score = await ScoreAsync(candidate, targets, token).ConfigureAwait(false);
             token.ThrowIfCancellationRequested();
             var elapsed = _clock() - start;
             if (elapsed > longestRun) longestRun = elapsed;
             engineFailures = score.Error is null ? 0 : engineFailures + 1;
             if (engineFailures >= options.MaxEngineFailuresInRow)
-                throw new SearchAbortedException("Ошибка движка: " + score.Error);
+                throw new SearchAbortedException("Ошибка движка: " + score.Error, engineError: true);
             return score;
         }
 
@@ -142,7 +150,7 @@ public sealed class StrategySearch(IEngineHost engine, IProber prober, Func<Time
                 await TestAsync(c, SearchPhase.Refine).ConfigureAwait(false);
             }
 
-            foreach (var contender in Rank(tested.Values).Where(s => s.Passed > 0).Take(3))
+            foreach (var contender in Rank(tested.Values).Where(Eligible).Take(3))
             {
                 if (!await VerifyAsync(contender).ConfigureAwait(false)) continue;
                 best = contender;

@@ -271,6 +271,35 @@ public class StrategySearchTests
     }
 
     [Fact]
+    public async Task QuestRejectsTradeOffWithPreviouslyAvailableSite()
+    {
+        var net = new FakeNetwork(MetaQuest.Targets.ToDictionary(t => t,
+            t => (Func<Candidate?, bool>)(candidate => t == MetaQuest.Store ? candidate is not null : candidate is null)));
+        var r = await new StrategySearch(net, net, () => net.Now).RunAsync(
+            MetaQuest.Options(TimeSpan.FromMinutes(6)), null, CancellationToken.None);
+        Assert.Equal([MetaQuest.Store], r.Blocked);
+        Assert.NotEmpty(r.Ranking);
+        Assert.All(r.Ranking, score =>
+        {
+            Assert.Equal(MetaQuest.Targets.Count, score.Total);
+            Assert.Equal(1, score.Passed);
+        });
+        Assert.Null(r.Best);
+    }
+
+    [Fact]
+    public async Task QuestVerifiesAllEndpointsTwice()
+    {
+        var net = new FakeNetwork(MetaQuest.Targets.ToDictionary(t => t,
+            t => (Func<Candidate?, bool>)(candidate => t != MetaQuest.Store || candidate is not null)));
+        var r = await new StrategySearch(net, net, () => net.Now).RunAsync(
+            MetaQuest.Options(TimeSpan.FromMinutes(6)), null, CancellationToken.None);
+        Assert.True(r.Best!.IsFull);
+        Assert.Equal(MetaQuest.Targets.Count, r.Best.Total);
+        Assert.Equal(r.Ranking.Count + 2, net.Starts);
+    }
+
+    [Fact]
     public async Task StoppedEngineCannotReceiveCreditForSuccessfulRequests()
     {
         var net = new FakeNetwork(new() { ["a.com"] = c => c is not null }) { ExitDuringProbe = true };

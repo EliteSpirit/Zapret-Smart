@@ -2,7 +2,10 @@ using ZapretSmart.Core.Strategies;
 
 namespace ZapretSmart.Core.Search;
 
-public sealed record ProbeResult(string Domain, bool Ok, TimeSpan Elapsed, long Bytes, string? Error);
+public sealed record ProbeResult(string Domain, bool Ok, TimeSpan Elapsed, long Bytes, string? Error)
+{
+    public int? HttpStatus { get; init; }
+}
 
 public interface IProber
 {

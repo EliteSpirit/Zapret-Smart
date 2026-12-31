@@ -10,7 +10,7 @@ namespace ZapretSmart.Core.Search;
 /// Системный прокси по умолчанию не используется: через прокси (часто его ставят VPN-клиенты) проверялся бы
 /// прокси, а не обход DPI, и любой кандидат выглядел бы рабочим.
 /// </summary>
-public sealed class HttpsProber(TimeSpan timeout, int minBytes = 64 * 1024, bool useProxy = false) : IProber
+public sealed class HttpsProber(TimeSpan timeout, int minBytes = 64 * 1024, bool useProxy = false, int? localProxyPort = null) : IProber
 {
     public const int MaxRedirects = 3;
 
@@ -25,7 +25,8 @@ public sealed class HttpsProber(TimeSpan timeout, int minBytes = 64 * 1024, bool
             PooledConnectionLifetime = TimeSpan.Zero,
             ConnectTimeout = timeout,
             AllowAutoRedirect = false,
-            UseProxy = useProxy,
+            UseProxy = useProxy || localProxyPort.HasValue,
+            Proxy = localProxyPort is int port ? new System.Net.WebProxy("127.0.0.1", port) : null,
         };
         using var client = new HttpClient(handler) { Timeout = Timeout.InfiniteTimeSpan };
         using var cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
@@ -61,7 +62,7 @@ public sealed class HttpsProber(TimeSpan timeout, int minBytes = 64 * 1024, bool
                 int n;
                 while (total < minBytes && (n = await body.ReadAsync(buf, cts.Token).ConfigureAwait(false)) > 0)
                     total += n;
-                return new ProbeResult(domain, true, sw.Elapsed, total, null);
+                return new ProbeResult(domain, true, sw.Elapsed, total, null) { HttpStatus = (int)resp.StatusCode };
             }
         }
         catch (OperationCanceledException) when (!ct.IsCancellationRequested)

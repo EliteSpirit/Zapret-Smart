@@ -351,19 +351,31 @@
               <Border Classes="card">
                 <Grid ColumnDefinitions="*,20,200">
                   <StackPanel Spacing="6">
-                    <TextBlock Classes="caption" Text="Сервисы: сайт вместе с его CDN (видео, картинки, вложения часто режут отдельно от сайта)" TextWrapping="Wrap" />
-                    <ItemsControl ItemsSource="{Binding Groups}" IsEnabled="{Binding !IsSearching}">
-                      <ItemsControl.ItemsPanel>
-                        <ItemsPanelTemplate><WrapPanel /></ItemsPanelTemplate>
-                      </ItemsControl.ItemsPanel>
-                      <ItemsControl.ItemTemplate>
-                        <DataTemplate x:DataType="vm:TargetGroupOption">
-                          <CheckBox IsChecked="{Binding IsSelected}" Content="{Binding Title}" Margin="0,0,16,0" />
-                        </DataTemplate>
-                      </ItemsControl.ItemTemplate>
-                    </ItemsControl>
-                    <TextBlock Classes="caption" Text="Сайты и адреса файлов для проверки, по одному на строку" />
-                    <TextBox Text="{Binding TargetsText}" AcceptsReturn="True" Height="140" IsEnabled="{Binding !IsSearching}" />
+                    <CheckBox IsChecked="{Binding IsMetaMode}" IsEnabled="{Binding !IsSearching}"
+                              Content="Meta Quest · магазин и раздача" AutomationProperties.Name="Режим Meta Quest" />
+                    <StackPanel Spacing="6" IsVisible="{Binding IsMetaMode}">
+                      <TextBlock Classes="title" Text="Проверка для Quest 3 и 3S" />
+                      <TextBlock Classes="muted" TextWrapping="Wrap"
+                                 Text="ПК проверит страницу магазина и связь с серверами входа, API и загрузок через локальный HTTP-прокси. Для сохранения должны ответить все четыре адреса в двух повторах." />
+                      <TextBlock Classes="caption" TextWrapping="Wrap" Text="{Binding QuestHosts}" />
+                      <TextBlock Classes="muted" TextWrapping="Wrap"
+                                 Text="Шлем должен использовать прокси раздачи. Одного подключения к Wi-Fi недостаточно. Вход в аккаунт, регион магазина и игровой UDP-трафик здесь не проверяются." />
+                    </StackPanel>
+                    <StackPanel Spacing="6" IsVisible="{Binding !IsMetaMode}">
+                      <TextBlock Classes="caption" Text="Сервисы: сайт вместе с его CDN (видео, картинки, вложения часто режут отдельно от сайта)" TextWrapping="Wrap" />
+                      <ItemsControl ItemsSource="{Binding Groups}" IsEnabled="{Binding !IsSearching}">
+                        <ItemsControl.ItemsPanel>
+                          <ItemsPanelTemplate><WrapPanel /></ItemsPanelTemplate>
+                        </ItemsControl.ItemsPanel>
+                        <ItemsControl.ItemTemplate>
+                          <DataTemplate x:DataType="vm:TargetGroupOption">
+                            <CheckBox IsChecked="{Binding IsSelected}" Content="{Binding Title}" Margin="0,0,16,0" />
+                          </DataTemplate>
+                        </ItemsControl.ItemTemplate>
+                      </ItemsControl>
+                      <TextBlock Classes="caption" Text="Сайты и адреса файлов для проверки, по одному на строку" />
+                      <TextBox Text="{Binding TargetsText}" AcceptsReturn="True" Height="140" IsEnabled="{Binding !IsSearching}" />
+                    </StackPanel>
                   </StackPanel>
                   <StackPanel Grid.Column="2" Spacing="6">
                     <TextBlock Classes="caption" Text="Лимит времени" />
@@ -424,10 +436,10 @@
                   <TextBlock Text="{Binding Summary}" TextWrapping="Wrap" Foreground="{DynamicResource ZsText}"
                              IsVisible="{Binding Summary, Converter={x:Static StringConverters.IsNotNullOrEmpty}}" />
                   <DockPanel Classes="reveal" IsVisible="{Binding Best, Converter={x:Static ObjectConverters.IsNotNull}}" Margin="0,4,0,0">
-                    <Button DockPanel.Dock="Right" Classes="primary" Content="Сохранить стратегию" Command="{Binding SaveResultCommand}" Margin="10,0,0,0" />
+                    <Button DockPanel.Dock="Right" Classes="primary" Content="{Binding SaveLabel}" Command="{Binding SaveResultCommand}" Margin="10,0,0,0" />
                     <TextBox Text="{Binding ResultName}" VerticalAlignment="Center" />
                   </DockPanel>
-                  <StackPanel Spacing="2" IsVisible="{Binding Best, Converter={x:Static ObjectConverters.IsNotNull}}">
+                  <StackPanel Spacing="2" IsVisible="{Binding ShowUdpOptions}">
                     <CheckBox IsChecked="{Binding AddQuic}" Content="Добавить QUIC (UDP 443): на нём Chrome грузит видео и Shorts YouTube" />
                     <CheckBox IsChecked="{Binding AddVoice}" Content="Добавить голос Discord (UDP)" />
                     <TextBlock Classes="caption" TextWrapping="Wrap"

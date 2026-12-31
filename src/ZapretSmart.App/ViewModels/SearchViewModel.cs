@@ -83,6 +83,27 @@ public sealed partial class SearchViewModel : ObservableObject, IDisposable
     [ObservableProperty] private string _summary = "";
     [ObservableProperty] private string _resultName = "Найденная стратегия";
 
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(SaveLabel))]
+    [NotifyPropertyChangedFor(nameof(ShowUdpOptions))]
+    private bool _isMetaMode;
+
+    public string SaveLabel => IsMetaMode ? "Сохранить для раздачи" : "Сохранить стратегию";
+    public bool ShowUdpOptions => Best is not null && !IsMetaMode;
+
+    public string QuestHosts => SearchTargets.DisplayList(MetaQuest.Targets);
+
+    partial void OnIsMetaModeChanged(bool value)
+    {
+        // Обычный список пользователя остаётся в редакторе, результаты разных режимов не смешиваем.
+        SetStep(0);
+        Tested.Clear();
+        Best = null;
+        HasResult = false;
+        Phase = Summary = "";
+        ResultName = value ? "Meta Quest" : "Найденная стратегия";
+    }
+
     /// <summary>Добавить к найденной стратегии QUIC (UDP 443): на нём Chrome грузит видео и Shorts YouTube.</summary>
     [ObservableProperty] private bool _addQuic = true;
 
@@ -97,6 +118,7 @@ public sealed partial class SearchViewModel : ObservableObject, IDisposable
 
     [ObservableProperty]
     [NotifyCanExecuteChangedFor(nameof(SaveResultCommand))]
+    [NotifyPropertyChangedFor(nameof(ShowUdpOptions))]
     private CandidateScore? _best;
 
     [ObservableProperty]
@@ -104,6 +126,12 @@ public sealed partial class SearchViewModel : ObservableObject, IDisposable
 
     private IReadOnlyList<string> Targets =>
         TargetsText.Split('\n').Select(SearchTargets.Normalize).Where(t => t.Length > 0).Distinct().ToList();
+
+    internal SearchOptions CurrentOptions()
+    {
+        var budget = TimeSpan.FromMinutes(BudgetMinutes);
+        return IsMetaMode ? MetaQuest.Options(budget) : new SearchOptions { Targets = Targets, TimeBudget = budget };
+    }
 
     /// <summary>Сервисы с CDN: галка добавляет в список все их цели или убирает их.</summary>
     public IReadOnlyList<TargetGroupOption> Groups { get; }
@@ -135,7 +163,8 @@ public sealed partial class SearchViewModel : ObservableObject, IDisposable
     [RelayCommand(CanExecute = nameof(CanStart))]
     private async Task Start()
     {
-        var targets = Targets;
+        var options = CurrentOptions();
+        var targets = options.Targets;
         var invalid = targets.Where(t => !SearchTargets.IsValid(t)).ToList();
         if (targets.Count == 0 || invalid.Count > 0)
         {
@@ -168,9 +197,11 @@ public sealed partial class SearchViewModel : ObservableObject, IDisposable
 
             var layout = _main.Paths.Layout with { ListsDir = _tempDir, IpsetsDir = _tempDir };
             _host = new WinwsEngineHost(_main.Paths.EngineExe, layout, EngineReadyTimeout);
-            var search = new StrategySearch(_host, new HttpsProber(ProbeTimeout));
+            await using var proxy = IsMetaMode ? MetaQuest.CreateLocalProxy() : null;
+            proxy?.Start();
+            var prober = proxy is null ? new HttpsProber(ProbeTimeout) : MetaQuest.CreateProber(proxy, ProbeTimeout);
+            var search = new StrategySearch(_host, prober);
             var progress = new Progress<SearchProgress>(OnProgress);
-            var options = new SearchOptions { Targets = targets, TimeBudget = TimeSpan.FromMinutes(BudgetMinutes) };
 
             var result = await Task.Run(() => search.RunAsync(options, progress, _cts.Token));
             ApplyResult(result, targets);
@@ -185,7 +216,7 @@ public sealed partial class SearchViewModel : ObservableObject, IDisposable
             SetStep(0);
             Phase = "Поиск прерван";
             // Отказ WinDivert движок уже объяснил строкой «! ...», общий совет поверх него только сбивал бы.
-            Summary = e.Message.Contains("| ! ", StringComparison.Ordinal)
+            Summary = !e.EngineError || e.Message.Contains("| ! ", StringComparison.Ordinal)
                 ? e.Message
                 : e.Message + ". Запущено ли приложение от имени администратора? Не мешает ли антивирус?";
         }
@@ -195,7 +226,7 @@ public sealed partial class SearchViewModel : ObservableObject, IDisposable
             Phase = "Поиск прерван";
             Summary = "Не найден движок: " + _main.Paths.EngineExe;
         }
-        catch (Exception e) when (e is StrategyRejectedException or IOException or UnauthorizedAccessException)
+        catch (Exception e) when (e is StrategyRejectedException or IOException or UnauthorizedAccessException or System.Net.Sockets.SocketException)
         {
             SetStep(0);
             Phase = "Поиск прерван";
@@ -220,13 +251,52 @@ public sealed partial class SearchViewModel : ObservableObject, IDisposable
     [RelayCommand(CanExecute = nameof(CanCancel))]
     private void Cancel() => _cts?.Cancel();
 
-    private bool CanSaveResult() => !IsSearching && Best is not null;
+    private bool CanSaveResult() => !IsSearching && Best is not null && (!IsMetaMode || Best.IsFull);
 
     [RelayCommand(CanExecute = nameof(CanSaveResult))]
     private void SaveResult()
     {
-        var name = string.IsNullOrWhiteSpace(ResultName) ? "Найденная стратегия" : ResultName.Trim();
+        if (!CanSaveResult()) return;
+        var name = string.IsNullOrWhiteSpace(ResultName) ? (IsMetaMode ? "Meta Quest" : "Найденная стратегия") : ResultName.Trim();
         var id = UserStrategyStore.NewId();
+        var strategy = IsMetaMode
+            ? CandidateGenerator.ToProbeStrategy(Best!.Candidate, id) with
+            {
+                Id = id, Name = name,
+                Description = $"Meta Quest · HTTPS через прокси, {Best.Passed}/{Best.Total} адресов. {Best.Candidate.Label}. Проверено на ПК {DateTime.Now:dd.MM.yyyy}.",
+            }
+            : BuildRegularStrategy(id, name);
+        try
+        {
+            _main.ListStore.WriteHostlist(id, SearchTargets.Hosts(IsMetaMode ? MetaQuest.Targets : _blocked));
+            _main.UserStrategies.Save(strategy);
+        }
+        catch (Exception e) when (e is StrategyRejectedException or IOException or UnauthorizedAccessException)
+        {
+            Summary += "\nНе сохранено: " + e.Message;
+            return;
+        }
+        if (IsMetaMode)
+        {
+            _main.ReloadStrategies(_main.SelectedStrategy?.Strategy.Id);
+            var saved = _main.Strategies.FirstOrDefault(item => item.Strategy.Id == id);
+            if (saved is null)
+            {
+                Summary += "\nНе удалось загрузить сохранённую стратегию.";
+                return;
+            }
+            _main.Share.Strategy = saved;
+            Summary += $"\n«{name}» выбрана для раздачи. Проверьте её в настройках в разделе «Раздача на телефон».";
+            return;
+        }
+        _main.ReloadStrategies(id);
+        Summary += _main.IsRunning
+            ? $"\nСохранено как «{name}». Сейчас работает другая стратегия: выключите обход и выберите новую на вкладке «Обход»."
+            : $"\nСохранено как «{name}» и выбрано на вкладке «Обход».";
+    }
+
+    private Strategy BuildRegularStrategy(string id, string name)
+    {
         // Сайты, на которых стратегию нашли, кладём в собственный список: в general и blocked их может не быть.
         string[] lists = [id, "general", Subscriptions.BlockedDomains.Id];
         var udp = (AddQuic, AddVoice) switch
@@ -236,23 +306,9 @@ public sealed partial class SearchViewModel : ObservableObject, IDisposable
             (false, true) => " UDP: голос Discord, настройки из готовой стратегии, поиском не проверялся. QUIC не перехватывается.",
             _ => " QUIC и голос Discord не перехватываются.",
         };
-        var s = UdpProfiles.Add(CandidateGenerator.ToStrategy(Best!.Candidate, id, name, lists, autoHostlist: true,
+        return UdpProfiles.Add(CandidateGenerator.ToStrategy(Best!.Candidate, id, name, lists, autoHostlist: true,
             $"Найдена поиском {DateTime.Now:dd.MM.yyyy}: {Best.Passed}/{Best.Total} целей, {Best.MedianLatency.TotalMilliseconds:0} мс. {Best.Candidate.Label}. Списки: сайты из поиска ({id}), general, blocked и автосписок." + udp),
             AddQuic, AddVoice, lists);
-        try
-        {
-            _main.ListStore.WriteHostlist(id, SearchTargets.Hosts(_blocked));
-            _main.UserStrategies.Save(s);
-        }
-        catch (Exception e) when (e is StrategyRejectedException or IOException or UnauthorizedAccessException)
-        {
-            Summary += "\nНе сохранено: " + e.Message;
-            return;
-        }
-        _main.ReloadStrategies(id);
-        Summary += _main.IsRunning
-            ? $"\nСохранено как «{name}». Сейчас работает другая стратегия: выключите обход и выберите новую на вкладке «Обход»."
-            : $"\nСохранено как «{name}» и выбрано на вкладке «Обход».";
     }
 
     private void OnProgress(SearchProgress p)
@@ -284,6 +340,24 @@ public sealed partial class SearchViewModel : ObservableObject, IDisposable
         Best = r.Best;
         _blocked = r.Blocked;
         var lines = new List<string>();
+        if (IsMetaMode)
+        {
+            if (r.NotBlocked.Count > 0)
+                lines.Add("Отвечали без стратегии: " + SearchTargets.DisplayList(r.NotBlocked));
+            if (r.Best is { IsFull: true } best)
+                lines.Add($"Meta Quest · {best.Passed}/{best.Total} адресов, {best.MedianLatency.TotalMilliseconds:0} мс. Оба повтора прошли через локальный прокси.");
+            else if (r.Blocked.Count == 0 && !r.BudgetExhausted)
+                lines.Add("Все узлы доступны с ПК. Проверьте, использует ли шлем прокси раздачи. Доступ к аккаунту и играм поиск не проверяет.");
+            else
+            {
+                lines.Add("Подтвердить все адреса Meta Quest не удалось. Частичный результат не сохраняется.");
+                if (r.Unreachable.Count > 0)
+                    lines.Add("Не ответили ни разу: " + SearchTargets.DisplayList(r.Unreachable));
+            }
+            if (r.BudgetExhausted) lines.Add("Поиск ограничен по времени.");
+            Summary = string.Join('\n', lines);
+            return;
+        }
         if (r.NotBlocked.Count > 0) lines.Add("Открываются и без обхода: " + SearchTargets.DisplayList(r.NotBlocked));
         if (r.Blocked.Count == 0 && r.BudgetExhausted)
         {

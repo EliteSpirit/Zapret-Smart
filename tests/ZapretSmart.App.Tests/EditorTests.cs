@@ -251,6 +251,46 @@ public sealed class EditorTests : IDisposable
     }
 
     [AvaloniaFact]
+    public void QuestSavesOnlyVerifiedHostsToSharingAndPreservesPcSettings()
+    {
+        using var vm = CreateVm();
+        var originalId = vm.SelectedStrategy!.Strategy.Id;
+        var search = vm.Search;
+        search.TargetsText = "example.org/A";
+        search.IsMetaMode = true;
+        var options = search.CurrentOptions();
+        Assert.Equal(MetaQuest.Targets, options.Targets);
+        Assert.True(options.RequireAllTargets);
+        Assert.Equal("Сохранить для раздачи", search.SaveLabel);
+        var best = FoundResult().Best! with { Total = options.Targets.Count };
+        search.ApplyResult(new SearchResult([MetaQuest.Store], options.Targets.Skip(1).ToList(), [best], best, false), options.Targets);
+        Assert.False(search.ShowUdpOptions);
+        Assert.True(search.SaveResultCommand.CanExecute(null));
+        search.SaveResultCommand.Execute(null);
+
+        var saved = vm.Share.Strategy!.Strategy;
+        Assert.Equal("Meta Quest", saved.Name);
+        Assert.Equal("443", saved.Intercept.Tcp);
+        Assert.Null(saved.Intercept.Udp);
+        var profile = Assert.Single(saved.Profiles);
+        Assert.False(profile.AutoHostlist);
+        Assert.Equal(saved.Id, Assert.Single(profile.Hostlists));
+        Assert.Equal(SearchTargets.Hosts(MetaQuest.Targets), File.ReadAllLines(vm.Paths.Layout.HostlistPath(saved.Id)));
+        Assert.Null(UdpProfiles.UpgradeFoundStrategy(saved));
+        Assert.Equal(originalId, vm.SelectedStrategy!.Strategy.Id);
+        Assert.False(vm.Share.IsEnabled);
+        using var reopened = CreateVm();
+        Assert.Equal(originalId, reopened.SelectedStrategy!.Strategy.Id);
+        Assert.Equal(saved.Id, reopened.Share.Strategy!.Strategy.Id);
+
+        search.IsMetaMode = false;
+        Assert.Equal(["example.org/A"], search.CurrentOptions().Targets);
+        Assert.False(search.CurrentOptions().RequireAllTargets);
+        Assert.Null(search.Best);
+        Assert.False(search.SaveResultCommand.CanExecute(null));
+    }
+
+    [AvaloniaFact]
     public void SavedSearchResultCoversTheSitesItWasFoundFor()
     {
         var vm = CreateVm();
